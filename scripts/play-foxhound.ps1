@@ -98,12 +98,12 @@ $settings = @{
     # The reflections' estimate is off: it took the light of what is on screen along the reflected direction, and
     # a magenta poster turned the cell's walls and bunk purple in patches (RTX 2060 SUPER, Series S, the camera
     # coming into the cell); without it those patches were gone, at the same frame rate.
-    # The estimate at 2.5 (was 0.8): swept live with VICTORY_AMBIENT_FILE in the pawn shop of the flashback,
-    # against a console capture of it (lit yellow walls, a green booth): 0.8 and 1.3 left it grey and dark, 3.5
-    # came closest there, 5 washed it out; 2.5 keeps the prison's rooms and corridors natural too.
-    # The air at most 0.8 times the light around (was 1.5): with the brighter estimate the prison's common room
-    # filled with haze at 1.5; at 0.8 it is clear, sunlight through its windows.
-    VICTORY_AMBIENT = '2.5'; VICTORY_AMBIENT_AIR = '0.8'; VICTORY_AMBIENT_SPECULAR = '0'
+    # The estimate at 3.0 (was 0.8) and the air at most 1.0 times the light around (was 1.5), measured on an RTX
+    # 2060 SUPER along the opening against a console capture of the flashback's pawn shop: 0.8 left the shop grey
+    # and dark; 2.5 with the air at 1.5 lit it but filled the prison's common room with haze; the air at 0.8
+    # cleared the room and darkened the shop again; 3.0 with 1.0 keeps the rooms clear and the shop's green booth
+    # and yellow walls lit. VICTORY_AMBIENT_FILE tunes it while playing.
+    VICTORY_AMBIENT = '3.0'; VICTORY_AMBIENT_AIR = '1.0'; VICTORY_AMBIENT_SPECULAR = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
