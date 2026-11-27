@@ -37,6 +37,10 @@ param(
     # AMD FidelityFX frame generation (FSR 3) in place of DLSS's: any card, an RTX 2060 SUPER too (DLSS Frame
     # Generation needs an RTX 40). Needs AMD's files from scripts\get-amd-fsr.ps1.
     [switch]$FsrFrameGen,
+    # Safe memory: host lists are made new and thrown away (VICTORY_LIST_POOL=0), for a PC whose shared GPU memory
+    # still runs out. On 16 GB past the flashback's pawn shop: peak 6.9 GB of the 7.48 budget instead of 7.37, but
+    # 6-8 fps there instead of 11-12.
+    [switch]$SafeMemory,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
     # begins as soon as the last is done. 30: the title's own rate.
     [ValidateRange(1, 1000)][int]$Fps = 1000,
@@ -166,6 +170,7 @@ $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 if ($ramGb -le 24) {
     $settings.VICTORY_KEEP_FREED = '0'; $settings.VICTORY_SNAPSHOT_POOL = '8'; $settings.VICTORY_LATE_WAIT_LISTS = '160'
 }
+if ($SafeMemory) { $settings.VICTORY_LIST_POOL = '0' }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 # Cards without DLSS frame generation (before the RTX 40, and other makers'): FSR frame generation by itself
 # when AMD's files are there and -FsrFrameGen was not given (-FsrFrameGen:$false leaves it off). On an RTX 2060
