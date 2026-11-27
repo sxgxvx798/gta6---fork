@@ -462,6 +462,58 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// What [`sweep`] lets go, at once, when the PC's memory shared with the card
+/// is nearly full or ran out (`E_OUTOFMEMORY`): idle host copies, textures
+/// and pool blocks, spare scratch chunks, the pipeline library's mapped file,
+/// and what waited for submissions that have finished. Not more often than
+/// every quarter second (every tenth after a refusal). The idea and its
+/// places are RAZDA4A-XEN's (crossducking, `emergency_reclaim`), put on the
+/// functions this tree has. `VICTORY_RECLAIM=0`: never.
+pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RECLAIM").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + if refused { 100 } else { 250 }
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let memory = host().and_then(|h| h.video_memory());
+    let before = memory.map_or(0, |m| m[3] >> 20);
+    trim_spare_chunks();
+    crate::pool::room(memory);
+    crate::pipeline::trim_library();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
+    bury(FINISHED.load(Ordering::Acquire));
+    let after = host().and_then(|h| h.video_memory()).map_or(0, |m| m[3] >> 20);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 50 || refused {
+        tracing::warn!(reason, before_mb = before, after_mb = after, "emergency reclaim of the PC's memory shared with the card");
+    }
+}
+
+/// Whether the PC's memory shared with the card is at 95 % of its budget or
+/// more (looked at most every 100 ms).
+fn shared_nearly_full() -> bool {
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = now_ms();
+    let at = AT.load(Ordering::Relaxed);
+    if now >= at + 100 && AT.compare_exchange(at, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let full = host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 95);
+        FULL.store(full, Ordering::Relaxed);
+    }
+    FULL.load(Ordering::Relaxed)
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -4292,6 +4344,9 @@ impl Host {
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
+        if shared_nearly_full() {
+            emergency_reclaim(false, "a host list is made with the shared memory at 95 %");
+        }
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
@@ -6632,6 +6687,26 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Out of the PC's memory shared with the card: what is idle is let
+            // go, and the list, which keeps the error until it is reset, is
+            // reset and closed empty. Its commands are lost (a frame may lack
+            // some of its picture) instead of the device (RAZDA4A-XEN's
+            // HostList::close recovery). The list was never sent, so its
+            // allocator is not in use.
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                crate::residency::allocation_error(&e);
+                emergency_reclaim(true, "a host list did not close for want of memory");
+                // SAFETY: our allocator and list, neither in flight.
+                let recovered = unsafe {
+                    self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None)).and_then(|()| self.list.Close())
+                };
+                if recovered.is_ok() {
+                    static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let lost = LOST.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::error!(lost, "a host list did not close for want of memory: its commands are dropped, the list closed empty");
+                    return;
+                }
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
