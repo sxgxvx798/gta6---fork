@@ -496,6 +496,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // memory held, not light: warm light has green above blue, the sky's
     // above red, so neither is taken for it.
     if (was.g < 0.8 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red), from
+    // Kemerd/VIctory-NVIDIA-RT 826ba150. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
