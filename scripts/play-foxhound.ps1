@@ -158,6 +158,14 @@ if ($Dlss -ne 'off') {
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
+# PCs of 24 GB of RAM or less (Windows lets the card share half of it): freed memory, snapshot buffers and
+# lists in flight are not kept. On 16 GB (RTX 2060 SUPER, Series S) the shared memory reached its 7.48 GB
+# budget a few minutes past the flashback's pawn shop and a host list failed to close with 0x8007000E (two
+# sessions, one the player's own); with these it stayed under it to 1,000 s at the same 11-12 fps there.
+$ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+if ($ramGb -le 24) {
+    $settings.VICTORY_KEEP_FREED = '0'; $settings.VICTORY_SNAPSHOT_POOL = '8'; $settings.VICTORY_LATE_WAIT_LISTS = '160'
+}
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 # Cards without DLSS frame generation (before the RTX 40, and other makers'): FSR frame generation by itself
 # when AMD's files are there and -FsrFrameGen was not given (-FsrFrameGen:$false leaves it off). On an RTX 2060
