@@ -101,7 +101,9 @@ $settings = @{
     # The estimate at 2.5 (was 0.8): swept live with VICTORY_AMBIENT_FILE in the pawn shop of the flashback,
     # against a console capture of it (lit yellow walls, a green booth): 0.8 and 1.3 left it grey and dark, 3.5
     # came closest there, 5 washed it out; 2.5 keeps the prison's rooms and corridors natural too.
-    VICTORY_AMBIENT = '2.5'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '0'
+    # The air at most 0.8 times the light around (was 1.5): with the brighter estimate the prison's common room
+    # filled with haze at 1.5; at 0.8 it is clear, sunlight through its windows.
+    VICTORY_AMBIENT = '2.5'; VICTORY_AMBIENT_AIR = '0.8'; VICTORY_AMBIENT_SPECULAR = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
