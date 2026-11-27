@@ -68,6 +68,17 @@ rendered rate.
   purple in patches when a magenta poster was in view, at no gain.
 - **Low-end defaults in the launcher**: DLSS Performance on cards of 8 GB or
   less; FSR frame generation on by itself on cards before the RTX 40.
+- **From two other NVIDIA forks, measured here first**:
+  [Kemerd/VIctory-NVIDIA-RT](https://github.com/Kemerd/VIctory-NVIDIA-RT) merged
+  (same base: its crash fixes, among them a division by zero in the
+  upscaler's jitter seen with DLSS Performance, a present race, Reflex, HDR10
+  and wide pictures; its submit-thread work stays behind `-Fast`, off: on the
+  RTX 2060 SUPER the card is the limit and it gained about 3 % in the
+  heaviest scene), and from
+  [Spaghetih/victory-sley-fork](https://github.com/Spaghetih/victory-sley-fork)
+  the SDWA sign and BC7 rotation fixes, placed 3D texture views, and
+  `VICTORY_AMBIENT_FILE` (the indirect light's level read from a file twice
+  a second, to tune it while playing).
 - **A profiler** (`scripts\profile.ps1`): runs a session and writes a report of
   what takes the CPU (by thread), the card (by kind of list and, in a timing
   run, by pipeline) and memory (private, resident, paging, card), with the
