@@ -129,7 +129,38 @@ fn parse(set: &str) -> Set {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
+    if let Some(live) = live() {
+        return live;
+    }
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+}
+
+/// `VICTORY_AMBIENT_FILE=<file>`: the file's first line is read again twice
+/// a second and taken as `VICTORY_AMBIENT` would be (`constant:1.5`, `1`,
+/// `0.6`, `off`), to tune the stand-in by eye in a running game. (The idea
+/// is Belobug's, VIctory-Belobug-AMD; taken from Spaghetih/victory-sley-fork
+/// 376bdfa6. A file that cannot be read or holds nothing leaves
+/// `VICTORY_AMBIENT`.)
+fn live() -> Option<Set> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let file = FILE.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FILE").filter(|v| !v.is_empty()).map(Into::into)).as_ref()?;
+    static LAST: Mutex<Option<(std::time::Instant, Option<Set>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((read, set)) = *last
+        && read.elapsed().as_millis() < 500
+    {
+        return set;
+    }
+    let was = last.and_then(|l| l.1);
+    let now = std::fs::read_to_string(file).ok().and_then(|text| {
+        let line = text.lines().next().unwrap_or_default().trim();
+        (!line.is_empty()).then(|| parse(line))
+    });
+    if now != was {
+        tracing::info!(?now, "the indirect light's stand-in set from VICTORY_AMBIENT_FILE");
+    }
+    *last = Some((std::time::Instant::now(), now));
+    now
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
