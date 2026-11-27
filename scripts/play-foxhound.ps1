@@ -107,7 +107,8 @@ $settings = @{
     # and dark; 2.5 with the air at 1.5 lit it but filled the prison's common room with haze; the air at 0.8
     # cleared the room and darkened the shop again; 3.0 with 1.0 keeps the rooms clear and the shop's green booth
     # and yellow walls lit. VICTORY_AMBIENT_FILE tunes it while playing.
-    VICTORY_AMBIENT = '3.0'; VICTORY_AMBIENT_AIR = '1.0'; VICTORY_AMBIENT_SPECULAR = '0'
+    # The air lowered again to 0.7 at the player's ask after playing (the haze still too thick at 1.0).
+    VICTORY_AMBIENT = '3.0'; VICTORY_AMBIENT_AIR = '0.7'; VICTORY_AMBIENT_SPECULAR = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
