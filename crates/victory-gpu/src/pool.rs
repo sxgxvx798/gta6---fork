@@ -179,6 +179,19 @@ pub(crate) fn note_moves(n: u64, bytes: u64, cold: u64, wrote: u64, slots: u64) 
     }
 }
 
+/// Number of frames a texture must be unused before being moved from hot blocks
+/// when VRAM is over budget (VICTORY_COLD_FRAMES). 0 (default) disables cold
+/// texture prioritization. Minimum 300 frames if set.
+pub(crate) fn cold_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_COLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |n| if n == 0 { 0 } else { n.max(300) })
+    })
+}
+
 fn tracking() -> bool {
     drain_on()
 }

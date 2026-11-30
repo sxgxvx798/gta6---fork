@@ -1307,6 +1307,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// Set when drain_moves marks this texture for remapping because it's cold
+    /// (unused for cold_frames) and in a hot block while over VRAM budget.
+    cold_move: std::sync::atomic::AtomicBool,
     /// When [`slot_evict`] last let its host copy go with its slots
     /// (`crate::host::moment`; 0: not since it came back), and when a copy
     /// made after that came back: not taken so again for [`PROTECT_MS`].
@@ -2734,6 +2737,98 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
     out
 }
 
+/// Marks textures in draining or hot pool blocks for remapping (unstages them,
+/// clears `host.made`, sets `host.grown=true`). Called once a second when
+/// `VICTORY_POOL_DRAIN=1` or `VICTORY_POOL_COMPACT=1`, respects
+/// `crate::pool::move_budget()` (32-128 MB/s depending on VRAM pressure).
+/// Returns addresses of textures marked for regrow.
+///
+/// With `VICTORY_POOL_COMPACT`, moves more the further the card is over its
+/// budget: `crate::pool::move_budget`. Cold textures (unused for `cold_frames`)
+/// are moved first when over budget.
+pub(crate) fn drain_moves() -> Vec<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cold_frames = crate::pool::cold_frames();
+    if !crate::pool::drain_on() && cold_frames == 0 {
+        return Vec::new();
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 1000, Relaxed, Relaxed).is_err() {
+        return Vec::new();
+    }
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let over = cold_frames > 0 && memory.is_some_and(|[budget, used, ..]| used >= budget);
+    let classes = crate::pool::moving(over);
+    if classes.is_empty() {
+        return Vec::new();
+    }
+    let is_cold = |used: u64| cold_frames > 0 && used != 0 && crate::host::long_ago(used, 0, cold_frames);
+    // What to move, the textures in blocks that drain first.
+    let all = textures();
+    let mut picks: Vec<(u8, usize)> = Vec::new();
+    let mut wrote = 0u64;
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed) {
+            continue;
+        }
+        let class = {
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, twin)) = made.as_ref() else { continue };
+            if twin.is_some() || host.tiled.is_some() {
+                continue;
+            }
+            use windows::core::Interface;
+            let Some(&class) = classes.get(&(host.texture.as_raw() as usize)) else { continue };
+            class
+        };
+        if class == 2 && !is_cold(r.host.used.load(Relaxed)) {
+            continue;
+        }
+        if crate::texture::host_wrote(at) {
+            wrote += 1;
+            continue;
+        }
+        picks.push((class, at));
+    }
+    picks.sort_by_key(|&(class, _)| class);
+    // (With `VICTORY_POOL_COMPACT`, more the further the card is over its
+    // budget: `crate::pool::move_budget`.)
+    let budget = crate::pool::move_budget(memory);
+    let (mut out, mut bytes, mut cold_n) = (Vec::new(), 0u64, 0u64);
+    for (class, at) in picks {
+        if bytes >= budget {
+            break;
+        }
+        // SAFETY: in the table, which is held.
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let still = made.as_ref().is_some_and(|(host, twin)| {
+            use windows::core::Interface;
+            twin.is_none() && classes.get(&(host.texture.as_raw() as usize)) == Some(&class)
+        });
+        if !still {
+            continue;
+        }
+        let cold = is_cold(r.host.used.load(Relaxed));
+        // Under the lock, as in `regrow`.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        r.host.cold_move.store(cold, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        cold_n += u64::from(cold);
+        out.push(r.data() as u64);
+    }
+    crate::pool::note_moves(out.len() as u64, bytes, cold_n, wrote, 0);
+    out
+}
+
 /// With [`slot_evict_settings`], under pressure: lets go of idle host
 /// copies of textures the title fills that only title slots hold, the ones
 /// a draw reads through a table (`crate::descriptor::evictable_slots`).
@@ -3441,6 +3536,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            cold_move: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
         },
