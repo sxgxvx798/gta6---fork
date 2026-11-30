@@ -1857,6 +1857,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
+        } else if let Some(h) = crate::host::host() {
+            // Render targets, depth, and UAV textures: read/written every frame
+            // (`VICTORY_RESIDENCY_PRIORITY=1`).
+            crate::host::keep_high(&h.device, &host.texture);
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);

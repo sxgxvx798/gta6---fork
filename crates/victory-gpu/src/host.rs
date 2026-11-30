@@ -412,6 +412,33 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     }
 }
 
+/// `VICTORY_RESIDENCY_PRIORITY=1` (off by default): marks render targets,
+/// depth, UAV textures, and card buffers `D3D12_RESIDENCY_PRIORITY_HIGH` so
+/// Windows demotes filled textures before frame-critical targets under VRAM
+/// pressure (ported from victory-tapin `5244fd49`).
+pub(crate) fn residency_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+pub(crate) static PRIORITY_HIGH: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn keep_high(device: &ID3D12Device, object: &impl Interface) {
+    if !residency_priority() {
+        return;
+    }
+    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        PRIORITY_HIGH[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let objects = [Some(object)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live object of the device's and its priority.
+    let done = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    PRIORITY_HIGH[usize::from(done.is_err())].fetch_add(1, Ordering::Relaxed);
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -11977,6 +12004,11 @@ impl Host {
                 crate::book::made(b, || "an unordered access buffer".into());
             }
             let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+            if made.is_ok()
+                && let Some(b) = &buffer
+            {
+                keep_high(&self.device, b);
+            }
             match made {
                 Ok(()) => {
                     if attempt == 2 {

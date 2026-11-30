@@ -1385,25 +1385,53 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_as(max, fresh_first())
+    }
+
+    /// [`Due::ordered`]; with `fresh_first` ([`fresh_first`]) the slots
+    /// uploaded whole and only looked at again (they show their own texture
+    /// already) come after the slots never served, not before (ported from
+    /// victory-tapin `5244fd49`).
+    fn ordered_as(self, max: usize, fresh_first: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let Due { mut again, mut fresh } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+        let (rechecks, again): (Vec<_>, Vec<_>) =
+            if fresh_first { again.into_iter().partition(|a| a.3.is_some()) } else { (Vec::new(), again) };
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
+            known.push(None);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+                known.push(None);
             }
         }
+        for &(_, index, write, checked) in &rechecks {
+            if order.len() >= max {
+                break;
+            }
+            order.push((index, write));
+            known.push(checked);
+        }
         order.truncate(max);
+        known.truncate(order.len());
         known.resize(order.len(), None);
         (order, known)
     }
+}
+
+/// Whether the slots due are served with the ones never uploaded first and
+/// the slots only looked at again for a change last (`VICTORY_QUEUE_FRESH_FIRST=1`;
+/// off by default: those looked at again first, as before).
+pub(crate) fn fresh_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_FRESH_FIRST").is_some_and(|v| v == "1"))
 }
 
 impl TextureQueue {
