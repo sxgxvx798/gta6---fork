@@ -3111,6 +3111,9 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    if crate::pool::waits() {
+        return None;
+    }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture

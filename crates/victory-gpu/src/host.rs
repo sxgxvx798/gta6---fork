@@ -7706,8 +7706,10 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
-            // into this one.
-            if crate::pool::on() && *first_upload {
+            // into this one. Only placed pool textures may receive D3D12
+            // aliasing barriers; committed fallback textures fail Close() with
+            // E_INVALIDARG (0x80070057).
+            if *first_upload && crate::pool::is_pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7753,8 +7755,10 @@ impl HostList {
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live. A fresh allocator is new and empty.
+        let mut stage = "allocator.Reset";
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                stage = "list.Reset";
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -7771,10 +7775,23 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                stage = "list.Close";
                 list.Close()
             })
         };
         if let Err(e) = recorded {
+            tracing::error!(
+                stage,
+                fresh,
+                aliasing = aliasing.len(),
+                to_copy = to_copy.len(),
+                syncs = syncs.len(),
+                uploads = uploads.len(),
+                barriers = barriers.len(),
+                hresult = format_args!("{:#010x}", e.code().0 as u32),
+                error = %e,
+                "host state prelude record failure detail"
+            );
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
