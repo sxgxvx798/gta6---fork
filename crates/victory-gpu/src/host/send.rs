@@ -237,6 +237,18 @@ pub(super) struct Own {
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+const COPY_TASK_BYTES: usize = 128 << 10;
+const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+const PARALLEL_COPY_MIN_RUNS: usize = 64;
+const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
+
+fn parallel_copy_work(beside: bool, moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
+    !beside
+        && moves > 0
+        && (scatter
+            || total_run_bytes >= PARALLEL_COPY_MIN_BYTES
+            || (moves >= PARALLEL_COPY_MIN_RUNS && total_run_bytes >= PARALLEL_COPY_SMALL_BYTES))
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -294,10 +306,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    let total_run_bytes: u64 = moves.iter().map(|m| m.2 as u64).sum();
+    STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    let parallelize = parallel_copy_work(false, moves.len(), total_run_bytes, !work.is_empty());
+    crate::shadow::copy_all(moves, parallelize);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

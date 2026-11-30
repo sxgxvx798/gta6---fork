@@ -843,8 +843,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 }
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
-pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+/// many or if `force_parallel` demands it (c267dc88: parallelize 64+ small runs).
+pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>, force_parallel: bool) {
     // 32:9 patch (`crate::aspect`): the title's fresh projections are
     // rewritten in its own memory before the copy takes them, so title, held
     // copy and card all agree on the wide matrix and nothing re-syncs the
@@ -857,7 +857,7 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
         }
     }
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
+    if force_parallel || bytes > 4 << 20 {
         wide(copy_jobs(copies));
         return;
     }
