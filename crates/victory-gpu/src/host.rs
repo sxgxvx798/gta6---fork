@@ -429,6 +429,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Pressure-only retirement of idle host lists and oversized fetch buffers.
+/// Opt-out via `VICTORY_IDLE_RECLAIM=0`.
+fn idle_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -454,6 +461,9 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
+        if idle_reclaim() {
+            crate::list::trim_idle(now);
+        }
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -465,11 +475,9 @@ fn sweep() {
 
 /// What [`sweep`] lets go, at once, when the PC's memory shared with the card
 /// is nearly full or ran out (`E_OUTOFMEMORY`): idle host copies, textures
-/// and pool blocks, spare scratch chunks, the pipeline library's mapped file,
-/// and what waited for submissions that have finished. Not more often than
-/// every quarter second (every tenth after a refusal). The idea and its
-/// places are RAZDA4A-XEN's (crossducking, `emergency_reclaim`), put on the
-/// functions this tree has. `VICTORY_RECLAIM=0`: never.
+/// and pool blocks, spare scratch chunks, idle host lists, the pipeline library's
+/// mapped file, and what waited for submissions that have finished. Not more
+/// often than every quarter second (every tenth after a refusal). `VICTORY_RECLAIM=0`: never.
 pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_RECLAIM").is_none_or(|v| v != "0")) {
@@ -483,8 +491,12 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
     {
         return;
     }
+    crate::telemetry::RECLAIMS.fetch_add(1, Ordering::Relaxed);
     let memory = host().and_then(|h| h.video_memory());
     let before = memory.map_or(0, |m| m[3] >> 20);
+    if idle_reclaim() {
+        crate::list::trim_idle(now);
+    }
     trim_spare_chunks();
     crate::pool::room(memory);
     crate::pipeline::trim_library();
@@ -499,17 +511,32 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
     }
 }
 
-/// Whether the PC's memory shared with the card is at 95 % of its budget or
-/// more (looked at most every 100 ms).
+/// Shared GPU memory trigger percentage for `shared_nearly_full`:
+/// 80 % on 16 GB RAM hosts (before pagefile thrashing), 95 % on 32 GB+ hosts.
+/// Override via `VICTORY_SHARED_RECLAIM_PERCENT` (50..=98).
+fn shared_reclaim_percent() -> u128 {
+    static PCT: OnceLock<u128> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_RECLAIM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u128>().ok())
+            .map(|p| p.clamp(50, 98))
+            .unwrap_or_else(|| if crate::residency::tight_host_ram() { 80 } else { 95 })
+    })
+}
+
+/// Whether the PC's memory shared with the card is at [`shared_reclaim_percent`]
+/// of its budget or more (looked at most every 100 ms).
 fn shared_nearly_full() -> bool {
     static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let now = now_ms();
     let at = AT.load(Ordering::Relaxed);
     if now >= at + 100 && AT.compare_exchange(at, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let pct = shared_reclaim_percent();
         let full = host()
             .and_then(|h| h.video_memory())
-            .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 95);
+            .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * pct);
         FULL.store(full, Ordering::Relaxed);
     }
     FULL.load(Ordering::Relaxed)
@@ -2384,6 +2411,42 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+fn spare_limit() -> u64 {
+    if keep_freed() && !crate::residency::limited_host_ram() {
+        SPARE_KEPT
+    } else if crate::residency::tight_host_ram() {
+        64 << 20
+    } else {
+        SPARE_MOST
+    }
+}
+
+/// Whether a list gives its scratch chunks back when its submission lands
+/// ([`HostList::release_scratch`]; on by default, `VICTORY_SCRATCH_AT_LANDING=0`: at its reset).
+fn scratch_at_landing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_AT_LANDING").is_none_or(|v| v != "0"))
+}
+
+/// [`give_chunks`] for a list whose submission has landed but which is reset only after the
+/// bury lag ([`HostList::release_scratch`]): the chunks the spare pool takes go there, and
+/// the others are handed back, to be freed at that reset as before.
+fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
+    let mut kept = Vec::new();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = spare_limit();
+    for (chunk, size) in chunks {
+        match spare.give(chunk, size, limit) {
+            None => {
+                ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            }
+            Some(chunk) => kept.push((chunk, size)),
+        }
+    }
+    kept
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
@@ -2396,12 +2459,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
-                spare.give(chunk, size, limit)
+                spare.give(chunk, size, spare_limit())
             } else {
                 Some(chunk)
             };
@@ -2485,6 +2543,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time this fetch capacity was needed (for shrinking under pressure).
+    fetched_large_at: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -4028,6 +4088,8 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time this fetch capacity was needed (for shrinking under pressure).
+    buffer_large_at: u64,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -4890,6 +4952,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_large_at: 0,
                 taken: 0,
                 out: 0,
             })
@@ -5263,6 +5326,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                buffer_large_at: 0,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -5381,6 +5445,9 @@ impl Host {
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+        if let Some(f) = fetch.as_mut() {
+            self.resize_fetch(&mut f.buffer, &mut f.buffer_large_at, total);
+        }
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -5394,10 +5461,6 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-        }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
@@ -5620,6 +5683,7 @@ impl Host {
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                        detached.release_scratch();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -5721,11 +5785,8 @@ impl Host {
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
+        self.resize_fetch(&mut work.fetched, &mut work.fetched_large_at, total);
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-            }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -6100,6 +6161,7 @@ impl Host {
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
+                            detached.release_scratch();
                         }
                         landed.push((flight.lists, flight.order));
                     }
@@ -7170,6 +7232,19 @@ impl HostList {
             drop(prelude);
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// Its submission has landed: the card read its scratch chunks for the last time, so
+    /// the next lists may take them now ([`spare_what_fits`]) rather than at its reset
+    /// after the bury lag. Opt-out via `VICTORY_SCRATCH_AT_LANDING=0`.
+    pub(crate) fn release_scratch(&self) {
+        if !scratch_pool() || !scratch_at_landing() {
+            return;
+        }
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        (scratch.current, scratch.used) = (0, 0);
+        let chunks = std::mem::take(&mut scratch.chunks);
+        scratch.chunks = spare_what_fits(chunks);
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -9997,6 +10072,59 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 impl Host {
+    /// Reuse ordinary fetch capacity; shrink an oversized peak after two seconds
+    /// below that size under memory pressure.
+    fn resize_fetch(
+        &self,
+        buffer: &mut Option<(ID3D12Resource, usize, u64)>,
+        large_at: &mut u64,
+        needed: u64,
+    ) {
+        let now = now_ms();
+        let capacity = buffer.as_ref().map_or(0, |b| b.2);
+        let wanted = needed.next_multiple_of(16 << 20);
+        let grow = needed > capacity;
+        if wanted >= capacity {
+            *large_at = now;
+        }
+        let shrink = idle_reclaim()
+            && crate::residency::pressured()
+            && wanted < capacity
+            && now.saturating_sub(*large_at) >= 2_000;
+        if grow || shrink {
+            if wanted == 0 {
+                *buffer = None;
+            } else if grow {
+                *buffer = None;
+                *buffer = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted));
+            } else if let Some(replacement) = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted)) {
+                *buffer = Some(replacement);
+            }
+            *large_at = now;
+        }
+    }
+
+    fn log_alloc_failure(&self, op: &str, heap_type: &str, size: u64, error: &windows::core::Error, attempt: u8) {
+        let mem = crate::telemetry::snapshot_host_memory();
+        let [vram_b, vram_u, sh_b, sh_u] = self.video_memory().map_or([0; 4], |m| m.map(|b| b >> 20));
+        tracing::warn!(
+            op,
+            heap_type,
+            size,
+            attempt,
+            hresult = format_args!("{:#010x}", error.code().0 as u32),
+            error = %error,
+            vram_used_mb = vram_u,
+            vram_budget_mb = vram_b,
+            shared_used_mb = sh_u,
+            shared_budget_mb = sh_b,
+            phys_avail_mb = mem.sys_phys_avail_mb,
+            commit_avail_mb = mem.sys_commit_avail_mb,
+            proc_private_mb = mem.proc_private_mb,
+            "D3D12 buffer allocation failed"
+        );
+    }
+
     /// The queue everything of ours runs on, for a call that must go to it
     /// in order with the lists (`crate::tiles`: a texture's levels are
     /// given memory ahead of the list that uploads them).
@@ -10004,7 +10132,6 @@ impl Host {
         &self.queue
     }
 
-    /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
@@ -10025,25 +10152,38 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
-        match made {
-            Ok(()) => buffer,
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no read-back buffer");
-                None
+        for attempt in 1..=2u8 {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a read-back buffer.
+            let made = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+            };
+            match made {
+                Ok(()) => {
+                    if attempt == 2 {
+                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return buffer;
+                }
+                Err(e) => {
+                    crate::residency::allocation_error(&e);
+                    self.log_alloc_failure("read_back_buffer", "READBACK", size, &e, attempt);
+                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        emergency_reclaim(true, "read_back_buffer E_OUTOFMEMORY");
+                        continue;
+                    }
+                    return None;
+                }
             }
         }
+        None
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -10066,39 +10206,51 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "an upload buffer".into());
-        }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
-                None
+        for attempt in 1..=2u8 {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of an upload buffer.
+            let made = unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        resident(&self.device, b)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            };
+            #[cfg(feature = "diagnostics")]
+            if made.is_ok()
+                && let Some(b) = &buffer
+            {
+                crate::book::made(b, || "an upload buffer".into());
+            }
+            match made {
+                Ok(()) => {
+                    if attempt == 2 {
+                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Some((buffer?, data.cast()));
+                }
+                Err(e) => {
+                    crate::residency::allocation_error(&e);
+                    self.log_alloc_failure("upload_buffer", "UPLOAD", size, &e, attempt);
+                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        emergency_reclaim(true, "upload_buffer E_OUTOFMEMORY");
+                        continue;
+                    }
+                    return None;
+                }
             }
         }
+        None
     }
 }
 
@@ -11526,39 +11678,52 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "a shared buffer".into());
-        }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
-                None
+        for attempt in 1..=2u8 {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            let made = unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        not_resident(),
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            };
+            #[cfg(feature = "diagnostics")]
+            if made.is_ok()
+                && let Some(b) = &buffer
+            {
+                crate::book::made(b, || "a shared buffer".into());
+            }
+            match made {
+                Ok(()) => {
+                    if attempt == 2 {
+                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Some((buffer?, data.cast()));
+                }
+                Err(e) => {
+                    crate::residency::allocation_error(&e);
+                    self.log_alloc_failure("shared_buffer", "CUSTOM_L0_WRITE_BACK", size, &e, attempt);
+                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        emergency_reclaim(true, "shared_buffer E_OUTOFMEMORY");
+                        continue;
+                    }
+                    return None;
+                }
             }
         }
+        None
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
@@ -11667,30 +11832,43 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                not_resident(),
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
-        #[cfg(feature = "diagnostics")]
-        if let Some(b) = &buffer {
-            crate::book::made(b, || "an unordered access buffer".into());
-        }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
-        match made {
-            Ok(()) => buffer,
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no unordered-access buffer");
-                None
+        for attempt in 1..=2u8 {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a device-local buffer.
+            let made = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    not_resident(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            #[cfg(feature = "diagnostics")]
+            if let Some(b) = &buffer {
+                crate::book::made(b, || "an unordered access buffer".into());
+            }
+            let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+            match made {
+                Ok(()) => {
+                    if attempt == 2 {
+                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return buffer;
+                }
+                Err(e) => {
+                    crate::residency::allocation_error(&e);
+                    self.log_alloc_failure("uav_buffer", "DEFAULT_VRAM", size, &e, attempt);
+                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        emergency_reclaim(true, "uav_buffer E_OUTOFMEMORY");
+                        continue;
+                    }
+                    return None;
+                }
             }
         }
+        None
     }
 }
 

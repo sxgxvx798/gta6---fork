@@ -55,7 +55,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            if crate::residency::tight_host_ram() { 0 } else { 1 }
+        } else if crate::residency::tight_host_ram() {
+            2
         } else {
             limit
         };
@@ -70,8 +72,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    const LOW_VRAM_BUDGET: u64 = 9 << 30;
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        // On 8 GB cards (DXGI budget ~6.8-7.5 GiB), never hold 64 empty 64 MiB VRAM
+        // blocks (4 GiB) idle; keep at most SPARE (2 blocks = 128 MiB).
+        Some([budget, used, ..]) if keep && budget > LOW_VRAM_BUDGET && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            SPARE_KEPT
+        }
         _ => SPARE,
     }
 }
@@ -950,9 +957,13 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GIB: u64 = 1 << 30;
+        // Cards with > 9 GiB budget keep SPARE_KEPT below 85 %.
+        assert_eq!(spares(Some([12 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([12 * GIB, (12 * GIB) / 100 * 86, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([12 * GIB, 1 * GIB, 0, 0]), false), SPARE);
+        // 8 GB cards (<= 9 GiB budget) stay lean at SPARE even below 85 %.
+        assert_eq!(spares(Some([7 * GIB, 4 * GIB, 0, 0]), true), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 
