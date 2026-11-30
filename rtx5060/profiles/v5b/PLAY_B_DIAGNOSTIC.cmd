@@ -1,0 +1,28 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+cd /d "%~dp0"
+rem ============================================================================
+rem PROJECT VICTORY RTX 5060 - V5B - PLAY_B_DIAGNOSTIC.cmd
+rem STABLE settings + external monitor (hard faults, commit, GPU) + the base's
+rem own per-frame CSV (VICTORY_BENCH_CSV: every present, for 1 %% lows).
+rem   set V5B_DIAG=vanilla   before running: the base without the fork's fixes.
+rem   set V5B_DIAG_FG=3      before running: FG 3X instead of 2X.
+rem ============================================================================
+call "%~dp0_V5B_COMMON.cmd" || exit /b 2
+if not defined V5B_DIAG set "V5B_DIAG=stable"
+if not defined V5B_DIAG_FG set "V5B_DIAG_FG=2"
+set "DIAG_EXTRA=%V5B_FIXES% --set VICTORY_TEXTURE_ROOM_PERCENT=88"
+if /i "%V5B_DIAG%"=="vanilla" set "DIAG_EXTRA="
+set "INT_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_internal.csv"
+set "MON_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_monitor.csv"
+set "FRAME_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_frames.csv"
+echo Internal CSV: %INT_CSV%
+echo Monitor CSV : %MON_CSV%
+echo Frames CSV  : %FRAME_CSV%
+echo Profile     : %V5B_DIAG%   FG=%V5B_DIAG_FG%X
+start "VIctory-Monitor-V5B" /min powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\victory_monitor.ps1" -OutCsv "%MON_CSV%" -IntervalMs 1000 -StopOnExit
+"%VICTORY_EXE%" play "%VICTORY_GAME_DIR%\game_scarlett_master.exe" %V5B_BASE% %DIAG_EXTRA% ^
+  --framegen %V5B_DIAG_FG% --fg-type dlss --fps 30 ^
+  --set VICTORY_TELEMETRY_CSV="%INT_CSV%" ^
+  --set VICTORY_BENCH_CSV="%FRAME_CSV%"
+exit /b %errorlevel%
