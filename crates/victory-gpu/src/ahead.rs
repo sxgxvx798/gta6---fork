@@ -22,8 +22,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 
-/// Kept in store once the first lot is made.
+/// Kept in store once the first lot is made (1024 on 32 GB+, 256 on 16 GB).
 const KEPT: usize = 1024;
+const KEPT_TIGHT: usize = 256;
+
+fn kept_limit() -> usize {
+    if crate::residency::tight_host_ram() { KEPT_TIGHT } else { KEPT }
+}
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -47,8 +52,17 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        let default = if crate::residency::tight_host_ram() { 1024 } else { 4096 };
+        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).min(16384)
     })
+}
+
+/// Releases idle pre-allocated 64 KiB buffers under host RAM or VRAM pressure.
+pub(crate) fn trim() {
+    let freed_shared = std::mem::take(&mut *SHARED.lock().unwrap_or_else(|e| e.into_inner()));
+    let freed_card = std::mem::take(&mut *CARD.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(freed_shared);
+    drop(freed_card);
 }
 
 /// Starts the thread that makes the buffers, once. Called when the first title buffer of any
@@ -127,14 +141,17 @@ fn fill() {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
+        let pressured = crate::residency::pressured();
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = card_wanted
+        let card_room = !pressured
+            && card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        let (more_shared, more_card) = (!pressured && shared < want, card < want && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && !pressured && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
+                let kept = first().min(kept_limit());
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
                      the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
@@ -144,11 +161,11 @@ fn fill() {
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    kept
                 );
-                want = first().min(KEPT);
+                want = kept;
             }
-            std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            std::thread::sleep(std::time::Duration::from_millis(if said || pressured { 100 } else { 50 }));
             continue;
         }
         if more_shared

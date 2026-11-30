@@ -465,6 +465,8 @@ fn sweep() {
             crate::list::trim_idle(now);
         }
         trim_spare_chunks();
+        send::trim_spare();
+        crate::ahead::trim();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -498,6 +500,8 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
         crate::list::trim_idle(now);
     }
     trim_spare_chunks();
+    send::trim_spare();
+    crate::ahead::trim();
     crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();

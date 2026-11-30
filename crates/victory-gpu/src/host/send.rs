@@ -119,8 +119,28 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// On 16 GB RAM hosts (`tight_host_ram`), cap idle send upload storage to 192 MiB
+/// instead of 768 MiB to prevent pinned RAM / Shared GPU memory bloat.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::tight_host_ram() {
+        192 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Drops idle spare send-upload buffers when host memory is pressured or under OOM reclaim.
+pub(super) fn trim_spare() {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
