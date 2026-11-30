@@ -319,8 +319,8 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 /// reserve stay reusable; only reset, GPU-complete lists live in IDLE.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64) {
-    let warm = if crate::residency::tight_host_ram() { 8 } else { 16 };
-    const REST_MS: u64 = 2_000;
+    let warm = 16usize;
+    const REST_MS: u64 = 10_000;
     let retired = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)

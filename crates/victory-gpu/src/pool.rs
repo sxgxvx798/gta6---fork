@@ -38,6 +38,20 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
+fn staging_keep_blocks() -> usize {
+    static BLOCKS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let explicit = *BLOCKS.get_or_init(|| {
+        std::env::var("VICTORY_STAGE_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| ((mb << 20) / BLOCK) as usize)
+    });
+    if let Some(n) = explicit {
+        return n.min(STAGING_KEPT);
+    }
+    if crate::residency::tight_host_ram() { 2 } else { STAGING_KEPT }
+}
+
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
@@ -52,14 +66,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        let cap = staging_keep_blocks();
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            if crate::residency::tight_host_ram() { 0 } else { 1 }
-        } else if crate::residency::tight_host_ram() {
-            2
+            // Keep at least 1 warm 64 MiB upload block during normal pressure
+            // so texture uploads do not stall every second on CreateCommittedResource
+            // + MakeResident (skornuta VICTORY_STAGE_POOL_MB=64 pattern).
+            1.min(cap)
         } else {
-            limit
+            limit.min(cap)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -315,6 +331,7 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }

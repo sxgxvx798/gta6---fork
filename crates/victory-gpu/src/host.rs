@@ -460,13 +460,26 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::critical_commit() {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
         trim_spare_chunks();
-        send::trim_spare();
+        send::trim_spare(true);
         crate::ahead::trim();
+    } else if crate::residency::pressured() {
+        // Rate-limit gentle pressure trimming (15 s cooldown) and keep warm
+        // reserves intact so we never create a 1 Hz CreateCommittedResource
+        // stutter loop during active 3D gameplay.
+        static LAST_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let prev = LAST_TRIM.load(Ordering::Relaxed);
+        if now >= prev + 15_000 && LAST_TRIM.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            if idle_reclaim() {
+                crate::list::trim_idle(now);
+            }
+            trim_spare_chunks();
+            send::trim_spare(false);
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -500,7 +513,7 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
         crate::list::trim_idle(now);
     }
     trim_spare_chunks();
-    send::trim_spare();
+    send::trim_spare(true);
     crate::ahead::trim();
     crate::pool::room(memory);
     crate::pipeline::trim_library();
@@ -10111,7 +10124,7 @@ impl Host {
         let shrink = idle_reclaim()
             && crate::residency::pressured()
             && wanted < capacity
-            && now.saturating_sub(*large_at) >= 2_000;
+            && now.saturating_sub(*large_at) >= 15_000;
         if grow || shrink {
             if wanted == 0 {
                 *buffer = None;

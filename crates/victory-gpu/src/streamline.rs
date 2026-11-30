@@ -1997,6 +1997,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         spent(T_UPSCALE_LOCK, began);
     }
     let output = camera.output;
+    if output[0] == 0 || output[1] == 0 || camera.render[0] == 0 || camera.render[1] == 0 {
+        return Err(format!("invalid DLSS dimensions: render={:?} output={output:?}", camera.render));
+    }
     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
         if let Some(&(_, _, size)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return size;
@@ -2466,7 +2469,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let kept = if marking { Some(frame_token(sl, frame)?) } else { None };
     let token = kept.as_ref().map_or(made_first, |kept| kept.token);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = if let Some((id, depth, motion, camera)) = fresh {
+    let on = if let Some((id, depth, motion, camera)) = fresh
+        && planes.size[0] > 0
+        && planes.size[1] > 0
+        && camera.render[0] > 0
+        && camera.render[1] > 0
+    {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
@@ -2576,16 +2584,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         options.num_frames_to_generate = generated;
         FG_TIMES.store(generated + 1, Relaxed);
-        // On <= 9 GiB VRAM budget cards (8 GB GPUs like RTX 5060), release DLSS-G
-        // buffers when Frame Generation is toggled off unless VICTORY_DLSSG_RETAIN=1.
-        let low_vram = crate::host::host()
-            .and_then(|h| h.video_memory())
-            .is_some_and(|[budget, ..]| budget > 0 && budget <= (9u64 << 30));
-        let retain = match std::env::var("VICTORY_DLSSG_RETAIN").ok().as_deref().map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => !low_vram,
-        };
+        // Retain DLSS-G VRAM buffers across brief non-upscaled frames (menus, loading
+        // screens, scene transitions) so Streamline does not destroy and recreate
+        // optical-flow allocations mid-gameplay (causing >100 ms stalls). Opt-out via
+        // VICTORY_DLSSG_RETAIN=0 if an explicit VRAM release on FG toggle-off is desired.
+        let retain = std::env::var("VICTORY_DLSSG_RETAIN").ok().as_deref().map(str::trim) != Some("0");
         options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         options.num_back_buffers = 2;
         options.color_width = planes.size[0];

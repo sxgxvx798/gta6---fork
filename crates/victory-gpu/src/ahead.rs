@@ -141,15 +141,20 @@ fn fill() {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
+        let critical = crate::residency::critical_commit();
         let pressured = crate::residency::pressured();
+        // Even under moderate pressure, keep a small warm floor (128 shared / 64 card = 12 MiB)
+        // so the submit thread does not stall on synchronous CreateCommittedResource calls.
+        let target_shared = if critical { 0 } else if pressured { want.min(128) } else { want };
+        let target_card = if critical { 0 } else if pressured { want.min(64) } else { want };
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = !pressured
+        let card_room = !critical
             && card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (!pressured && shared < want, card < want && card_room);
+        let (more_shared, more_card) = (shared < target_shared, card < target_card && card_room);
         if !more_shared && !more_card {
-            if !said && !pressured && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && !critical && !pressured && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
                 let kept = first().min(kept_limit());
                 tracing::info!(

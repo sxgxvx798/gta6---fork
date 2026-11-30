@@ -140,11 +140,21 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 }
 
 fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
-    let enter_phys = if tight { 3584 * MIB } else { 3 * GIB };
-    if was {
+    if tight {
+        // On 16 GB Windows 11 systems running GTA VI, free physical RAM sits at
+        // 2.0-3.5 GiB in normal gameplay. Only enter pressure when physical RAM
+        // truly gets tight (<= 1.5 GiB) or OS commit drops <= 3 GiB, with clean
+        // hysteresis (exit >= 2.5 GiB phys and >= 4.5 GiB commit) to avoid 1 Hz
+        // cache-nuking oscillations.
+        if was {
+            physical < 2560 * MIB || commit < 4608 * MIB
+        } else {
+            physical <= 1536 * MIB || commit <= 3 * GIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
-        physical <= enter_phys || commit <= 4 * GIB
+        physical <= 3 * GIB || commit <= 4 * GIB
     }
 }
 
@@ -188,7 +198,7 @@ pub(crate) fn pressured() -> bool {
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB), physical RAM is
-/// critically low on a 16 GB system (< 1 GiB), or an allocation just failed with
+/// critically low on a 16 GB system (< 768 MiB), or an allocation just failed with
 /// `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
@@ -196,7 +206,7 @@ pub(crate) fn critical_commit() -> bool {
         return true;
     }
     let (phys, commit) = sample_memory(now);
-    commit < 1536 * MIB || (tight_host_ram() && phys < GIB)
+    commit < 1536 * MIB || (tight_host_ram() && phys < 768 * MIB)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -254,7 +264,12 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
-        assert!(next_pressure_for(false, 3500 * MIB, 20 * GIB, true));
+        // Tight 16 GB hysteresis: normal 2.6 GiB free is NOT pressured; <= 1.5 GiB enters;
+        // stays pressured at 2.0 GiB; exits once >= 2.5 GiB phys and >= 4.5 GiB commit.
+        assert!(!next_pressure_for(false, 2600 * MIB, 20 * GIB, true));
+        assert!(next_pressure_for(false, 1400 * MIB, 20 * GIB, true));
+        assert!(next_pressure_for(true, 2000 * MIB, 20 * GIB, true));
+        assert!(!next_pressure_for(true, 2600 * MIB, 20 * GIB, true));
     }
 
     #[test]

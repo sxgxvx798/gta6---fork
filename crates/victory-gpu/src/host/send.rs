@@ -119,26 +119,55 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
-/// On 16 GB RAM hosts (`tight_host_ram`), cap idle send upload storage to 192 MiB
-/// instead of 768 MiB to prevent pinned RAM / Shared GPU memory bloat.
+/// Configurable via `VICTORY_CARD_WINDOW_UPLOAD_MB`; defaults to 128 MiB on
+/// 16 GB RAM hosts (`tight_host_ram`), 768 MiB on 32 GB+ hosts.
 fn kept() -> u64 {
     if on_card() {
-        256 << 20
-    } else if crate::residency::tight_host_ram() {
-        192 << 20
+        return 256 << 20;
+    }
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    let explicit = *CAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOW_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(32, 768) << 20)
+    });
+    if let Some(bytes) = explicit {
+        return bytes;
+    }
+    if crate::residency::tight_host_ram() {
+        128 << 20
     } else {
         768 << 20
     }
 }
 
-/// Drops idle spare send-upload buffers when host memory is pressured or under OOM reclaim.
-pub(super) fn trim_spare() {
+/// Drops idle spare send-upload buffers. When `all` is false (normal pressure),
+/// keeps up to 32 MiB warm so per-frame sends avoid CreateCommittedResource stalls;
+/// when `all` is true (critical commit / OOM reclaim), releases everything.
+pub(super) fn trim_spare(all: bool) {
+    const WARM_FLOOR: u64 = 32 << 20;
     let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.is_empty() {
             return;
         }
-        std::mem::take(&mut *spare)
+        if all {
+            std::mem::take(&mut *spare)
+        } else {
+            let mut kept_bytes = 0u64;
+            let mut drop_list = Vec::new();
+            let mut i = 0;
+            while i < spare.len() {
+                if kept_bytes + spare[i].size <= WARM_FLOOR {
+                    kept_bytes += spare[i].size;
+                    i += 1;
+                } else {
+                    drop_list.push(spare.swap_remove(i));
+                }
+            }
+            drop_list
+        }
     };
     drop(freed);
 }
