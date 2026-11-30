@@ -421,13 +421,12 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 }
 
 /// Alpha byte for the 1x1 neutral stand-in texture (`VICTORY_NEUTRAL_ALPHA`,
-/// default `0`: transparent alpha so alpha-tested foliage leaf cards and
-/// alpha-blended particles are cleanly discarded instead of rendering as solid
-/// opaque grey triangles while their texture waits for upload; opaque surfaces
-/// ignore alpha and still receive mid-grey RGB `0x80`. Set `128` for legacy
-/// opaque-grey behavior).
+/// default `128`: opaque mid-grey so waiting textures show solid placeholder
+/// instead of flickering between transparent/visible when VRAM pool is full.
+/// Transparent `0` causes massive screen flicker with `tex_wait_no_room` spikes.
+/// Set `0` only if pool compaction eliminates waits).
 fn neutral_alpha_from(raw: Option<&str>) -> u8 {
-    raw.and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(0)
+    raw.and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(128)
 }
 
 fn neutral_alpha() -> u8 {

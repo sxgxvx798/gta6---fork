@@ -2446,10 +2446,9 @@ pub(crate) fn hold_until_ready() -> bool {
 const RETURNED_IDLE_MS: u64 = 20_000;
 
 /// Adaptive protection window for textures that already returned once after
-/// eviction. On 8 GB cards, a fixed 20-second lock prevents abandoned-district
-/// textures from freeing VRAM during fast driving. Scales smoothly with DXGI
-/// VRAM utilization (`used / budget`) unless overridden via
-/// `VICTORY_RETURNED_IDLE_MS`.
+/// eviction. Raised thresholds to 95%/90%/83% from 92%/86%/78% so VRAM stays
+/// fuller longer before aggressive eviction, reducing `tex_wait_no_room` stalls
+/// when pool fragmentation keeps budget at 98% with 551 MB stranded in holes.
 #[cfg(any(windows, test))]
 fn adaptive_returned_idle_ms_for(memory: Option<[u64; 4]>, override_ms: Option<u64>) -> u64 {
     if let Some(ms) = override_ms {
@@ -2458,11 +2457,11 @@ fn adaptive_returned_idle_ms_for(memory: Option<[u64; 4]>, override_ms: Option<u
     match memory {
         Some([budget, used, ..]) if budget > 0 => {
             let pct = used.saturating_mul(100) / budget;
-            if pct >= 92 {
+            if pct >= 95 {
                 0
-            } else if pct >= 86 {
+            } else if pct >= 90 {
                 1_500
-            } else if pct >= 78 {
+            } else if pct >= 83 {
                 5_000
             } else {
                 RETURNED_IDLE_MS
@@ -5684,9 +5683,9 @@ float4 lit() : SV_Target { return 1.0; }
         let budget = 7000u64 << 20;
         assert_eq!(adaptive_returned_idle_ms_for(None, None), 20_000);
         assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5000 << 20, 0, 0]), None), 20_000); // 71%
-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5600 << 20, 0, 0]), None), 5_000);  // 80%
-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6160 << 20, 0, 0]), None), 1_500);  // 88%
-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), None), 0);      // 93%
-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), Some(12_000)), 12_000);
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5900 << 20, 0, 0]), None), 5_000);  // 84%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6350 << 20, 0, 0]), None), 1_500);  // 91%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6680 << 20, 0, 0]), None), 0);      // 95%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6680 << 20, 0, 0]), Some(12_000)), 12_000);
     }
 }

@@ -114,10 +114,12 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether new 64 MiB texture blocks are gated by the card's real VRAM use
-/// against the texture line (`VICTORY_POOL_GATE=0` disables; on by default).
+/// against the texture line (`VICTORY_POOL_GATE=1` enables; off by default on
+/// 8 GB cards to prevent `tex_wait_no_room` stalls when 551 MB fragmentation
+/// keeps pool at 98% but leaves textures homeless).
 pub(crate) fn gate() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_some_and(|v| v == "1"))
 }
 
 /// Whether a piece is cut from the fullest block that has room for it
