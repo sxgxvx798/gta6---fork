@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 rem ============================================================================
 rem PROJECT VICTORY RTX 5060 - V5B - PRELOAD_B_SHADERS.cmd
-rem Fills the V5B shader cache (cache-strategyB) before playing, with the
+rem Fills the V5B shader cache (cache-v5b) before playing, with the
 rem STABLE profile's settings (some switches are part of the cache key), then
 rem starts the game. Takes a while; stopped, the next run goes on from there.
 rem A named cache gets no automatic preload, so the first V5B run without

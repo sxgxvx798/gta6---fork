@@ -17,7 +17,7 @@
 ## 2. Изоляция от V1–V5 (что гарантирует `_V5B_COMMON.cmd`)
 | Что | V1–V5 | V5B |
 |---|---|---|
-| Кеш шейдеров | `%LOCALAPPDATA%\VIctory\cache-lowend` | `%LOCALAPPDATA%\VIctory\cache-strategyB` (если путь содержит `cache-lowend`, лаунчер отказывается стартовать) |
+| Кеш шейдеров | `%LOCALAPPDATA%\VIctory\cache-lowend` | `%LOCALAPPDATA%\VIctory\cache-v5b` (если путь содержит `cache-lowend`, лаунчер отказывается стартовать) |
 | Настройки F1, логи | `%LOCALAPPDATA%\victory` | `<папка сборки>\home` (`victory-settings.txt` копируется один раз) |
 | Сейвы | `%LOCALAPPDATA%\victory\data` | `<папка сборки>\data`: **копия**, сделанная при первом старте (robocopy). Оригиналы V5B не пишет |
 | WC_BAR | 0 | 0 (1 только в `PLAY_B_EXPERIMENTAL_WCBAR`) |
@@ -80,7 +80,7 @@ cargo build --release --bin victory
 Ставить только в папку V5B.
 
 ## 5. План заездов (один маршрут, как для V5)
-1. `PRELOAD_B_SHADERS.cmd`: один раз заполнить `cache-strategyB`. Он прогревает шейдеры и запускает игру.
+1. `PRELOAD_B_SHADERS.cmd`: один раз заполнить `cache-v5b`. Он прогревает шейдеры и запускает игру.
    Без прогрева первый заезд будет с фризами компиляции, и сравнивать его нельзя.
 2. `PLAY_B_VANILLA.cmd`, 20 минут: чистая база. Сейв → 2 минуты пешком → 15 минут езды → резкие повороты камеры.
 3. `PLAY_B_STABLE.cmd`, тот же маршрут: база с нашими фиксами.

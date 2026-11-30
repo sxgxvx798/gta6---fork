@@ -8,7 +8,7 @@ rem fork's 16 GB / 8 GB fixes (B.1-B.4). EXPERIMENTAL: it does not replace
 rem V2/V4/V5 until the comparison runs are in.
 rem
 rem Isolation (nothing of V1-V5 is read or written):
-rem   * Shader cache : %LOCALAPPDATA%\VIctory\cache-strategyB  (never cache-lowend:
+rem   * Shader cache : %LOCALAPPDATA%\VIctory\cache-v5b  (never cache-lowend:
 rem                    this base translates shaders differently, translator
 rem                    7ff85b12..., and deletes a foreign cache it is not told
 rem                    to keep. A named cache is never deleted.)
@@ -34,7 +34,7 @@ if not defined VICTORY_STREAMLINE_DIR set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sd
 if not defined VICTORY_FIDELITYFX_DIR set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
 
 rem --- Shader cache: always named, never the V1-V5 one. ----------------------
-if not defined V5B_CACHE_DIR set "V5B_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-strategyB"
+if not defined V5B_CACHE_DIR set "V5B_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-v5b"
 echo "%V5B_CACHE_DIR%" | findstr /i /c:"cache-lowend" >nul && (
   echo [ERROR] V5B must not use cache-lowend ^(V1-V5 cache^). Unset V5B_CACHE_DIR.
   exit /b 2
