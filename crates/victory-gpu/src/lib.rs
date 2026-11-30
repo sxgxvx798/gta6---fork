@@ -60,6 +60,11 @@ pub mod dxgi;
 mod external;
 #[cfg(windows)]
 mod fileback;
+/// The title's own memory as `victory-hle` counts it (physical pages held and
+/// bytes committed through `XMemVirtualAlloc`), for the telemetry CSV (RTX
+/// 5060 low-memory fork, B.6).
+pub static TITLE_MEMORY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Configure optional file-backed CPU mirrors before the GPU is initialised.
 /// The caller must validate this absolute folder with `ensure_outside_repo`.
 /// Only submission-owned two-sided copies use it; no file is imported by D3D12.

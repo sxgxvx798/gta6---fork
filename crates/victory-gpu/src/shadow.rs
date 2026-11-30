@@ -538,6 +538,19 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// [`live_span_bytes`] by part, for the telemetry CSV (B.6): card sides of
+/// title buffers' copies (with `VICTORY_CARD_ALL`'s second sides in PC
+/// memory), windows with a card side, the arena's, and windows in card
+/// memory the CPU maps (`VICTORY_WINDOWS_BAR_MB`).
+pub(crate) fn span_parts() -> [u64; 4] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        ARENA_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)

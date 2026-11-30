@@ -77,6 +77,14 @@ fn used_is_title() -> bool {
     *ON
 }
 
+/// Tells the GPU side's telemetry the title's own memory (B.6).
+fn tell_title_memory() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pages = TITLE_PAGES.load(Relaxed).saturating_mul(PAGE) as u64;
+    victory_gpu::TITLE_MEMORY[0].store(pages, Relaxed);
+    victory_gpu::TITLE_MEMORY[1].store(TITLE_COMMITTED.load(Relaxed) as u64, Relaxed);
+}
+
 fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
     pages.saturating_mul(PAGE).saturating_add(committed).min(process)
 }
@@ -601,6 +609,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
+        tell_title_memory();
     }
     // For hosts that cannot be asked whether memory is a placeholder (Wine).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
@@ -1529,6 +1538,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
+    tell_title_memory();
     1
 }
 
@@ -1549,6 +1559,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
     let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(gone.len())));
+    tell_title_memory();
     if trace_sections() {
         let mut by_section = BTreeMap::new();
         for slice in &gone {

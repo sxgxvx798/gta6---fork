@@ -69,11 +69,14 @@ vic_shadow_card_mb,vic_tex_staging_mb,vic_spare_scratch_mb,\
 oom_errors,reclaims,reclaim_retries_ok,sl_vram_warns,pressured,\
 null_slot_clips,max_title_slot,neutral_standins,tex_evicted,tex_returned,tex_let_go_again,tex_reuploaded,tex_wait_no_room,tex_wait_no_place,\
 pool_drain_chosen,pool_drain_emptied,pool_drain_given_up,pool_moved,pool_moved_mb,pool_live_tracked,pool_move_slots,pool_moves_broken,\
-b_gone_neutral,b_low_ram_mode,b_xmem_title\n";
+b_gone_neutral,b_low_ram_mode,b_xmem_title,\
+b_card_copies_mb,b_windows_card_mb,b_arena_card_mb,b_windows_mapped_mb,b_mirror_private_mb,b_mirror_file_mb,\
+b_sysmem_copies_mb,b_upload_chunks_mb,b_upload_other_mb,b_title_pages_mb,b_title_committed_mb,\
+b_pipelines_made,b_pipelines_loaded,b_returned_kept\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 67;
+const COLUMNS: usize = 81;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -176,6 +179,17 @@ pub(crate) fn record(w: FrameWindow) {
     let tex_wait_no_room = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
     let low_ram = u8::from(crate::residency::low_ram_mode());
     let xmem_title = u8::from(std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
+    // B.6: what the process's memory and the card's spans are made of.
+    let [card_copies, windows_card, arena_card, windows_mapped] = crate::shadow::span_parts().map(|b| b / MIB);
+    let mirror_private = crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) / MIB;
+    let mirror_file = crate::shadow::FILE_CPU_BYTES.load(Ordering::Relaxed) / MIB;
+    let sysmem_copies = crate::residency::fallback_live_bytes() / MIB;
+    let upload_chunks = crate::host::ALIVE[2].load(Ordering::Relaxed) / MIB;
+    let upload_other = crate::host::ALIVE[7].load(Ordering::Relaxed) / MIB;
+    let [title_pages, title_committed] = [0, 1].map(|i| crate::TITLE_MEMORY[i].load(Ordering::Relaxed) / MIB);
+    let pipelines_made = crate::pipeline::library::MADE.load(Ordering::Relaxed);
+    let pipelines_loaded = crate::pipeline::library::LOADED.load(Ordering::Relaxed);
+    let returned_kept = crate::resource::RETURNED_KEPT.load(Ordering::Relaxed);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -226,7 +240,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {},,,,{},{},{},{},{},{},,,{},,\
          ,,,,,,,,\
-         {},{},{}",
+         {},{},{},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -279,6 +294,20 @@ pub(crate) fn record(w: FrameWindow) {
         gone_neutral,
         low_ram,
         xmem_title,
+        card_copies,
+        windows_card,
+        arena_card,
+        windows_mapped,
+        mirror_private,
+        mirror_file,
+        sysmem_copies,
+        upload_chunks,
+        upload_other,
+        title_pages,
+        title_committed,
+        pipelines_made,
+        pipelines_loaded,
+        returned_kept,
     );
     let _ = state.writer.flush();
 }
@@ -296,6 +325,8 @@ mod tests {
         assert_eq!(names[29], "dxgi_vram_used_mb");
         assert_eq!(names[46], "pressured");
         assert_eq!(names[63], "pool_moves_broken");
-        assert_eq!(names[64..], ["b_gone_neutral", "b_low_ram_mode", "b_xmem_title"]);
+        assert_eq!(names[64..67], ["b_gone_neutral", "b_low_ram_mode", "b_xmem_title"]);
+        assert_eq!(names[67], "b_card_copies_mb");
+        assert_eq!(names[80], "b_returned_kept");
     }
 }

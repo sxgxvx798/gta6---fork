@@ -124,7 +124,13 @@ rem STAGING_NO_ZERO, QUEUE_FRESH_FIRST, POOL_COMPACT. CARD_AWAKE is off by
 rem default here. --res: Series S always outputs 1920x1080 (scene 960x540 with
 rem DLSS Performance); "--res 1440" in the log is the option's default and is
 rem used only by the Series X profile. "--res 1080" does not exist.
+rem B.6: RETURNED_IDLE_MS=20000  a texture the idle sweep let go once and that
+rem                       came back is let go again only after 20 s idle, not
+rem                       after 1.5 s (B.5 run 022258: 89,702 let go, 24,078
+rem                       back in 10 min; the player's textures went white
+rem                       while uploading again). A flush still takes them.
 set V5B_LIMITS=--set VICTORY_CARD_ALL=0 ^
+ --set VICTORY_RETURNED_IDLE_MS=20000 ^
  --set VICTORY_TEXTURE_CATCHUP=0 ^
  --set VICTORY_TEXTURE_STAGE_MB=96 ^
  --set VICTORY_SPARE_BLOCKS=4 ^

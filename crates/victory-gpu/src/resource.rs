@@ -3529,6 +3529,9 @@ pub(crate) fn let_go_idle() {
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
     let began = std::time::Instant::now();
+    // B.6: copies that came back are held longer (`VICTORY_RETURNED_IDLE_MS`).
+    let returned_ms = returned_idle_ms();
+    let idle_of = |r: &Resource| sweep_idle_ms(idle_ms, r.host.gone.load(Relaxed), returned_ms, flush != 0);
     const PART: usize = 8192;
     const MAX_SWEEP_US: u128 = 4_000;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3544,7 +3547,7 @@ pub(crate) fn let_go_idle() {
                 // SAFETY: as below.
                 let r = unsafe { &*(at as *const Resource) };
                 let used = r.host.used.load(Relaxed);
-                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_of(r), IDLE_FRAMES) {
                     by_age.push((used & 0xffff_ffff, at));
                 }
             }
@@ -3556,7 +3559,7 @@ pub(crate) fn let_go_idle() {
                 // SAFETY: as below.
                 let r = unsafe { &*(at as *const Resource) };
                 let used = r.host.used.load(Relaxed);
-                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_of(r), IDLE_FRAMES) {
                     by_age.push((used & 0xffff_ffff, at));
                 }
             }
@@ -3595,6 +3598,11 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        let idle_needed = idle_of(r);
+        if idle_needed != idle_ms && !crate::host::long_ago(used, idle_needed, IDLE_FRAMES) {
+            RETURNED_KEPT.fetch_add(1, Relaxed);
+            continue;
+        }
         if unmapped_only {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
@@ -3618,7 +3626,7 @@ pub(crate) fn let_go_idle() {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_needed, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -3746,6 +3754,43 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
     } else {
         (card_idle, card_most, false)
     }
+}
+
+/// `VICTORY_RETURNED_IDLE_MS` (RTX 5060 low-memory fork, B.6; unset or 0:
+/// off, as before): a host copy the idle sweep let go once and that was made
+/// again (`Hosted::gone`) is let go again by the sweep only after this long
+/// idle, not after the card rule's 1.5 to 5 s. On an 8 GB card with frame
+/// generation the card sits over the texture queue's line for the whole run
+/// (windows in mapped card memory, targets and Streamline are not textures),
+/// so the sweep let go whatever was idle 1.5 s: 89,702 copies let go and
+/// 24,078 made again in ten minutes (V5B run 20261201-022258), the player's
+/// own textures among them, white while their upload ran. A flush (the card
+/// or the PC out of memory) takes them as before.
+#[cfg(windows)]
+pub(crate) fn returned_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_RETURNED_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if ms > 0 {
+            tracing::info!(
+                ms,
+                "textures made again after the idle sweep let them go are let go again only after this long idle (VICTORY_RETURNED_IDLE_MS)"
+            );
+        }
+        ms
+    })
+}
+
+/// Copies the sweep passed over for [`returned_idle_ms`], since the start.
+#[cfg(windows)]
+pub(crate) static RETURNED_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The idle time a copy needs to go at a sweep: `idle_ms`, or for a copy
+/// that came back after being let go ([`returned_idle_ms`]) the longer of the
+/// two, except at a flush.
+#[cfg(any(windows, test))]
+fn sweep_idle_ms(idle_ms: u64, came_back: bool, returned_ms: u64, flush: bool) -> u64 {
+    if came_back && !flush { idle_ms.max(returned_ms) } else { idle_ms }
 }
 
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -8894,6 +8939,20 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(texture_bytes(buf), None, "buffers must not report a texture footprint");
         resource_release(buf);
+    }
+
+    #[test]
+    fn copies_that_came_back_wait_longer_for_the_sweep_except_at_a_flush() {
+        use super::sweep_idle_ms;
+        // Off (0): as before.
+        assert_eq!(sweep_idle_ms(1_500, true, 0, false), 1_500);
+        // Never let go: the card rule's time.
+        assert_eq!(sweep_idle_ms(1_500, false, 20_000, false), 1_500);
+        // Came back: the longer of the two.
+        assert_eq!(sweep_idle_ms(1_500, true, 20_000, false), 20_000);
+        assert_eq!(sweep_idle_ms(600_000, true, 20_000, false), 600_000);
+        // A flush takes them as before.
+        assert_eq!(sweep_idle_ms(1_000, true, 20_000, true), 1_000);
     }
 
     #[test]
