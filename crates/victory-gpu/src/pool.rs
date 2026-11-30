@@ -179,6 +179,17 @@ pub(crate) fn note_moves(n: u64, bytes: u64, cold: u64, wrote: u64, slots: u64) 
     }
 }
 
+fn tracking() -> bool {
+    drain_on()
+}
+
+pub(crate) fn moving(hot_too: bool) -> std::collections::HashMap<usize, u8> {
+    if !tracking() {
+        return Default::default();
+    }
+    lock(&TEXTURES).moving(hot_too)
+}
+
 #[derive(Copy, Clone)]
 struct CompactFill {
     live: u64,
@@ -803,6 +814,20 @@ impl<B: Clone> Pool<B> {
                 DRAIN[D_CHOSEN].fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    fn moving(&self, hot_too: bool) -> std::collections::HashMap<usize, u8> {
+        let mut out = std::collections::HashMap::new();
+        for (&host_addr, &(block, _)) in &self.live {
+            if let Some(b) = self.blocks.get(block).and_then(Option::as_ref) {
+                if b.draining != 0 {
+                    out.insert(host_addr, 1);
+                } else if hot_too {
+                    out.insert(host_addr, 2);
+                }
+            }
+        }
+        out
     }
 }
 
