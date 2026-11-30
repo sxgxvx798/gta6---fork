@@ -299,11 +299,38 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
     found.unwrap_or(if small_ram { small } else { large })
 }
 
+/// `VICTORY_LOW_RAM_MODE=1` (off unless asked): host memory pressure as a
+/// 16 GB laptop with Windows' memory compression sees it (RTX 5060 low-memory
+/// fork, 009f4ef3/a1321c66/2644f70d). There the PC's free memory sits at
+/// 200-600 MiB through open-world play while 15-20 GiB can still be
+/// committed, so the rule below (pressure at 3 GiB free, cleared at 5) holds
+/// pressure for the whole run: texture prefetch at 64 MB a frame, idle upload
+/// storage trimmed every sweep, a 1 Hz create/trim stutter (V1/V2 runs on an
+/// RTX 5060 Laptop, 8 GB, 16 GB RAM). With it, pressure comes from what can
+/// still be committed (at most 3 GiB), from the PC's memory really running
+/// out (at most 192 MiB) or from the card spilling into shared memory (4 GiB
+/// of it used), and clears with room: 4.5 GiB of commit, 384 MiB free and
+/// under 3.5 GiB shared.
+pub(crate) fn low_ram_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOW_RAM_MODE").is_some_and(|v| v == "1"))
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
+    }
+}
+
+/// [`next_pressure`] for [`low_ram_mode`]; `shared_gpu` is the PC memory the
+/// card uses now (DXGI's non-local group).
+fn next_pressure_low_ram(was: bool, physical: u64, commit: u64, shared_gpu: u64) -> bool {
+    if was {
+        physical < 384 * MIB || commit < 4608 * MIB || shared_gpu >= 3584 * MIB
+    } else {
+        physical <= 192 * MIB || commit <= 3 * GIB || shared_gpu >= 4 * GIB
     }
 }
 
@@ -313,7 +340,17 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let low_ram = low_ram_mode();
+    let shared_gpu = if low_ram {
+        crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[3])
+    } else {
+        0
+    };
+    let pressure = if low_ram {
+        next_pressure_low_ram(was, physical, commit, shared_gpu)
+    } else {
+        next_pressure(was, physical, commit)
+    };
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -322,6 +359,8 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                shared_gpu_mib = shared_gpu >> 20,
+                low_ram_mode = low_ram,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -399,8 +438,16 @@ pub(crate) fn critical_commit() -> bool {
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+    prefetch_limit_for(bytes, pressure, critical, limited, low_ram_mode(), staging)
+}
+
+/// [`prefetch_limit`]; under [`low_ram_mode`] 32 MB a frame while pressured
+/// or with 256 MB of staging already held (the V2 rule on 16 GB).
+fn prefetch_limit_for(bytes: u64, pressure: bool, critical: bool, limited: bool, low_ram: bool, staging: u64) -> u64 {
     if critical {
         bytes.min(16 << 20)
+    } else if low_ram && (pressure || staging >= 256 * MIB) {
+        bytes.min(32 << 20)
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
@@ -880,6 +927,33 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn a_16_gb_laptop_is_not_pressured_by_compressed_memory_alone() {
+        // 419 MiB free with 20 GiB to commit: the upstream rule holds pressure,
+        // the low-RAM one does not.
+        assert!(next_pressure(false, 419 * MIB, 20 * GIB));
+        assert!(!next_pressure_low_ram(false, 419 * MIB, 20 * GIB, 0));
+        assert!(next_pressure_low_ram(false, 180 * MIB, 20 * GIB, 0));
+        assert!(next_pressure_low_ram(true, 300 * MIB, 20 * GIB, 0));
+        assert!(!next_pressure_low_ram(true, 400 * MIB, 20 * GIB, 0));
+        assert!(next_pressure_low_ram(false, 2 * GIB, 3 * GIB, 0));
+        assert!(next_pressure_low_ram(true, 2 * GIB, 4 * GIB, 0));
+        assert!(!next_pressure_low_ram(true, 2 * GIB, 5 * GIB, 0));
+        // The card spilling into shared memory: in at 4 GiB, out under 3.5.
+        assert!(!next_pressure_low_ram(false, 600 * MIB, 15 * GIB, 3900 * MIB));
+        assert!(next_pressure_low_ram(false, 600 * MIB, 15 * GIB, 4200 * MIB));
+        assert!(next_pressure_low_ram(true, 600 * MIB, 15 * GIB, 3700 * MIB));
+        assert!(!next_pressure_low_ram(true, 600 * MIB, 15 * GIB, 3400 * MIB));
+    }
+
+    #[test]
+    fn low_ram_prefetch_is_held_to_32_mb_while_pressured_or_staging_is_full() {
+        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, true, 256 * MIB), 32 << 20);
+        assert_eq!(prefetch_limit_for(512 << 20, true, false, false, true, 0), 32 << 20);
+        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, true, 255 * MIB), 512 << 20);
+        assert_eq!(prefetch_limit_for(512 << 20, true, true, false, true, 0), 16 << 20);
     }
 
     #[test]
