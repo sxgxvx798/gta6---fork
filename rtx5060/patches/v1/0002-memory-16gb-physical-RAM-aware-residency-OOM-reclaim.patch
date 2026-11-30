@@ -1,0 +1,1108 @@
+From 009f4ef376427911774101cf095c246e4ba35094 Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 03:00:41 +0300
+Subject: [PATCH 02/10] memory(16gb): physical-RAM-aware residency, OOM
+ reclaim+retry, idle trim, scratch-at-landing, fetch shrink, XMem spare
+
+---
+ apps/victory/src/main.rs               |   5 +-
+ crates/victory-gpu/src/host.rs         | 426 ++++++++++++++++++-------
+ crates/victory-gpu/src/list.rs         |  24 ++
+ crates/victory-gpu/src/pool.rs         |  21 +-
+ crates/victory-gpu/src/residency.rs    | 115 +++++--
+ crates/victory-hle/src/lib.rs          |   2 +
+ crates/victory-hle/src/modules/xmem.rs | 107 ++++++-
+ 7 files changed, 547 insertions(+), 153 deletions(-)
+
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index b7ee76fd..e574f430 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -403,7 +403,10 @@ fn main() -> Result<()> {
+     match_d3d12_core();
+     // Before anything else can take the address space it needs.
+     #[cfg(windows)]
+-    victory_hle::reserve_upload_space();
++    {
++        victory_hle::reserve_upload_space();
++        victory_hle::reserve_title_spare();
++    }
+     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
+     #[cfg(all(windows, feature = "diagnostics"))]
+     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index f2ef42c2..f4732178 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -429,6 +429,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
+     }
+ }
+ 
++/// Pressure-only retirement of idle host lists and oversized fetch buffers.
++/// Opt-out via `VICTORY_IDLE_RECLAIM=0`.
++fn idle_reclaim() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
++}
++
+ /// Once a second, before a submission starts: lets go of what nothing
+ /// names any more (copies of windows of title memory, staging buffers,
+ /// host copies of textures the title fills).
+@@ -454,6 +461,9 @@ fn sweep() {
+     crate::book::check();
+     crate::residency::refresh();
+     if crate::residency::pressured() {
++        if idle_reclaim() {
++            crate::list::trim_idle(now);
++        }
+         trim_spare_chunks();
+     }
+     crate::pool::room(host().and_then(|h| h.video_memory()));
+@@ -465,11 +475,9 @@ fn sweep() {
+ 
+ /// What [`sweep`] lets go, at once, when the PC's memory shared with the card
+ /// is nearly full or ran out (`E_OUTOFMEMORY`): idle host copies, textures
+-/// and pool blocks, spare scratch chunks, the pipeline library's mapped file,
+-/// and what waited for submissions that have finished. Not more often than
+-/// every quarter second (every tenth after a refusal). The idea and its
+-/// places are RAZDA4A-XEN's (crossducking, `emergency_reclaim`), put on the
+-/// functions this tree has. `VICTORY_RECLAIM=0`: never.
++/// and pool blocks, spare scratch chunks, idle host lists, the pipeline library's
++/// mapped file, and what waited for submissions that have finished. Not more
++/// often than every quarter second (every tenth after a refusal). `VICTORY_RECLAIM=0`: never.
+ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
+     static ON: OnceLock<bool> = OnceLock::new();
+     if !*ON.get_or_init(|| std::env::var_os("VICTORY_RECLAIM").is_none_or(|v| v != "0")) {
+@@ -483,8 +491,12 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
+     {
+         return;
+     }
++    crate::telemetry::RECLAIMS.fetch_add(1, Ordering::Relaxed);
+     let memory = host().and_then(|h| h.video_memory());
+     let before = memory.map_or(0, |m| m[3] >> 20);
++    if idle_reclaim() {
++        crate::list::trim_idle(now);
++    }
+     trim_spare_chunks();
+     crate::pool::room(memory);
+     crate::pipeline::trim_library();
+@@ -499,17 +511,32 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
+     }
+ }
+ 
+-/// Whether the PC's memory shared with the card is at 95 % of its budget or
+-/// more (looked at most every 100 ms).
++/// Shared GPU memory trigger percentage for `shared_nearly_full`:
++/// 80 % on 16 GB RAM hosts (before pagefile thrashing), 95 % on 32 GB+ hosts.
++/// Override via `VICTORY_SHARED_RECLAIM_PERCENT` (50..=98).
++fn shared_reclaim_percent() -> u128 {
++    static PCT: OnceLock<u128> = OnceLock::new();
++    *PCT.get_or_init(|| {
++        std::env::var("VICTORY_SHARED_RECLAIM_PERCENT")
++            .ok()
++            .and_then(|v| v.trim().parse::<u128>().ok())
++            .map(|p| p.clamp(50, 98))
++            .unwrap_or_else(|| if crate::residency::tight_host_ram() { 80 } else { 95 })
++    })
++}
++
++/// Whether the PC's memory shared with the card is at [`shared_reclaim_percent`]
++/// of its budget or more (looked at most every 100 ms).
+ fn shared_nearly_full() -> bool {
+     static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+     let now = now_ms();
+     let at = AT.load(Ordering::Relaxed);
+     if now >= at + 100 && AT.compare_exchange(at, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
++        let pct = shared_reclaim_percent();
+         let full = host()
+             .and_then(|h| h.video_memory())
+-            .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 95);
++            .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * pct);
+         FULL.store(full, Ordering::Relaxed);
+     }
+     FULL.load(Ordering::Relaxed)
+@@ -2384,6 +2411,42 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+     })
+ }
+ 
++fn spare_limit() -> u64 {
++    if keep_freed() && !crate::residency::limited_host_ram() {
++        SPARE_KEPT
++    } else if crate::residency::tight_host_ram() {
++        64 << 20
++    } else {
++        SPARE_MOST
++    }
++}
++
++/// Whether a list gives its scratch chunks back when its submission lands
++/// ([`HostList::release_scratch`]; on by default, `VICTORY_SCRATCH_AT_LANDING=0`: at its reset).
++fn scratch_at_landing() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_AT_LANDING").is_none_or(|v| v != "0"))
++}
++
++/// [`give_chunks`] for a list whose submission has landed but which is reset only after the
++/// bury lag ([`HostList::release_scratch`]): the chunks the spare pool takes go there, and
++/// the others are handed back, to be freed at that reset as before.
++fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
++    let mut kept = Vec::new();
++    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
++    let limit = spare_limit();
++    for (chunk, size) in chunks {
++        match spare.give(chunk, size, limit) {
++            None => {
++                ALIVE[3].fetch_add(1, Ordering::Relaxed);
++                ALIVE[4].fetch_add(size, Ordering::Relaxed);
++            }
++            Some(chunk) => kept.push((chunk, size)),
++        }
++    }
++    kept
++}
++
+ /// A list is done with `chunks` (it was reset after its submissions ran,
+ /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
+ /// without the pool.
+@@ -2396,12 +2459,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+         for (chunk, size) in chunks {
+             let back = if scratch_pool() {
+-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+-                    SPARE_KEPT
+-                } else {
+-                    SPARE_MOST
+-                };
+-                spare.give(chunk, size, limit)
++                spare.give(chunk, size, spare_limit())
+             } else {
+                 Some(chunk)
+             };
+@@ -2485,6 +2543,8 @@ struct CardWork {
+     differs: (ID3D12Resource, usize, u64),
+     /// Where the pieces that differ are fetched to: PC memory, mapped.
+     fetched: Option<(ID3D12Resource, usize, u64)>,
++    /// Last time this fetch capacity was needed (for shrinking under pressure).
++    fetched_large_at: u64,
+     /// The dwords of `differs` taken by plans whose results were not read
+     /// yet.
+     taken: u32,
+@@ -4028,6 +4088,8 @@ struct RelayFetch {
+     sent: u64,
+     /// Buffer, mapping, bytes.
+     buffer: Option<(ID3D12Resource, usize, u64)>,
++    /// Last time this fetch capacity was needed (for shrinking under pressure).
++    buffer_large_at: u64,
+     /// Pieces caught while a later flight was writing them.
+     suspects: torn::Suspects,
+     /// What earlier fetches brought of flights not landed yet.
+@@ -4890,6 +4952,7 @@ impl Host {
+                 pso,
+                 differs: (differs, data as usize, RESULTS),
+                 fetched: None,
++                fetched_large_at: 0,
+                 taken: 0,
+                 out: 0,
+             })
+@@ -5263,6 +5326,7 @@ impl Host {
+                 event,
+                 sent: 0,
+                 buffer: None,
++                buffer_large_at: 0,
+                 suspects: torn::Suspects::default(),
+                 had: crate::land::Had::default(),
+             })
+@@ -5381,6 +5445,9 @@ impl Host {
+         // The sends these flights ran behind, all a fetch on the copy queue
+         // is known to have run behind.
+         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
++        if let Some(f) = fetch.as_mut() {
++            self.resize_fetch(&mut f.buffer, &mut f.buffer_large_at, total);
++        }
+         if pieces.is_empty() {
+             // Nothing to fetch: every send so far is older than the next
+             // fetch, if that goes to the queue the sends went to.
+@@ -5394,10 +5461,6 @@ impl Host {
+         let Some(f) = fetch.as_mut() else {
+             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
+         };
+-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+-            let size = total.next_multiple_of(16 << 20);
+-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+-        }
+         let Some((buffer, data, _)) = f.buffer.clone() else {
+             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+         };
+@@ -5620,6 +5683,7 @@ impl Host {
+                     }
+                     for detached in &mut flight.lists {
+                         detached.release_tables();
++                        detached.release_scratch();
+                     }
+                     landed.push((flight.lists, flight.order));
+                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
+@@ -5721,11 +5785,8 @@ impl Host {
+             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+         }
+         let mut written = vec![0usize; plan.ranges.len()];
++        self.resize_fetch(&mut work.fetched, &mut work.fetched_large_at, total);
+         if !pieces.is_empty() {
+-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
+-                let size = total.next_multiple_of(16 << 20);
+-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+-            }
+             let Some((fetched, data, _)) = &work.fetched else {
+                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+             };
+@@ -6100,6 +6161,7 @@ impl Host {
+                         }
+                         for detached in &mut flight.lists {
+                             detached.release_tables();
++                            detached.release_scratch();
+                         }
+                         landed.push((flight.lists, flight.order));
+                     }
+@@ -7172,6 +7234,19 @@ impl HostList {
+         }
+     }
+ 
++    /// Its submission has landed: the card read its scratch chunks for the last time, so
++    /// the next lists may take them now ([`spare_what_fits`]) rather than at its reset
++    /// after the bury lag. Opt-out via `VICTORY_SCRATCH_AT_LANDING=0`.
++    pub(crate) fn release_scratch(&self) {
++        if !scratch_pool() || !scratch_at_landing() {
++            return;
++        }
++        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
++        (scratch.current, scratch.used) = (0, 0);
++        let chunks = std::mem::take(&mut scratch.chunks);
++        scratch.chunks = spare_what_fits(chunks);
++    }
++
+     /// Only after the list's last submission finished (every one is waited
+     /// for).
+     pub(crate) fn reset(&self) {
+@@ -9997,6 +10072,59 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
+ }
+ 
+ impl Host {
++    /// Reuse ordinary fetch capacity; shrink an oversized peak after two seconds
++    /// below that size under memory pressure.
++    fn resize_fetch(
++        &self,
++        buffer: &mut Option<(ID3D12Resource, usize, u64)>,
++        large_at: &mut u64,
++        needed: u64,
++    ) {
++        let now = now_ms();
++        let capacity = buffer.as_ref().map_or(0, |b| b.2);
++        let wanted = needed.next_multiple_of(16 << 20);
++        let grow = needed > capacity;
++        if wanted >= capacity {
++            *large_at = now;
++        }
++        let shrink = idle_reclaim()
++            && crate::residency::pressured()
++            && wanted < capacity
++            && now.saturating_sub(*large_at) >= 2_000;
++        if grow || shrink {
++            if wanted == 0 {
++                *buffer = None;
++            } else if grow {
++                *buffer = None;
++                *buffer = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted));
++            } else if let Some(replacement) = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted)) {
++                *buffer = Some(replacement);
++            }
++            *large_at = now;
++        }
++    }
++
++    fn log_alloc_failure(&self, op: &str, heap_type: &str, size: u64, error: &windows::core::Error, attempt: u8) {
++        let mem = crate::telemetry::snapshot_host_memory();
++        let [vram_b, vram_u, sh_b, sh_u] = self.video_memory().map_or([0; 4], |m| m.map(|b| b >> 20));
++        tracing::warn!(
++            op,
++            heap_type,
++            size,
++            attempt,
++            hresult = format_args!("{:#010x}", error.code().0 as u32),
++            error = %error,
++            vram_used_mb = vram_u,
++            vram_budget_mb = vram_b,
++            shared_used_mb = sh_u,
++            shared_budget_mb = sh_b,
++            phys_avail_mb = mem.sys_phys_avail_mb,
++            commit_avail_mb = mem.sys_commit_avail_mb,
++            proc_private_mb = mem.proc_private_mb,
++            "D3D12 buffer allocation failed"
++        );
++    }
++
+     /// The queue everything of ours runs on, for a call that must go to it
+     /// in order with the lists (`crate::tiles`: a texture's levels are
+     /// given memory ahead of the list that uploads them).
+@@ -10004,7 +10132,6 @@ impl Host {
+         &self.queue
+     }
+ 
+-    /// A buffer in the upload heap, mapped for writing.
+     /// A buffer of `size` bytes the card writes and we read (a read back),
+     /// in the state copies into it need.
+     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+@@ -10025,25 +10152,38 @@ impl Host {
+             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+             ..Default::default()
+         };
+-        let mut buffer: Option<ID3D12Resource> = None;
+-        // SAFETY: plain creation of a read-back buffer.
+-        let made = unsafe {
+-            self.device.CreateCommittedResource(
+-                &heap,
+-                D3D12_HEAP_FLAG_NONE,
+-                &desc,
+-                D3D12_RESOURCE_STATE_COPY_DEST,
+-                None,
+-                &mut buffer,
+-            )
+-        };
+-        match made {
+-            Ok(()) => buffer,
+-            Err(e) => {
+-                tracing::warn!(error = %e, size, "no read-back buffer");
+-                None
++        for attempt in 1..=2u8 {
++            let mut buffer: Option<ID3D12Resource> = None;
++            // SAFETY: plain creation of a read-back buffer.
++            let made = unsafe {
++                self.device.CreateCommittedResource(
++                    &heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &desc,
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    None,
++                    &mut buffer,
++                )
++            };
++            match made {
++                Ok(()) => {
++                    if attempt == 2 {
++                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
++                    }
++                    return buffer;
++                }
++                Err(e) => {
++                    crate::residency::allocation_error(&e);
++                    self.log_alloc_failure("read_back_buffer", "READBACK", size, &e, attempt);
++                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
++                        emergency_reclaim(true, "read_back_buffer E_OUTOFMEMORY");
++                        continue;
++                    }
++                    return None;
++                }
+             }
+         }
++        None
+     }
+ 
+     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+@@ -10066,39 +10206,51 @@ impl Host {
+             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+             ..Default::default()
+         };
+-        let mut buffer: Option<ID3D12Resource> = None;
+-        let mut data = std::ptr::null_mut();
+-        // SAFETY: plain creation and mapping of an upload buffer.
+-        let made = unsafe {
+-            self.device
+-                .CreateCommittedResource(
+-                    &heap,
+-                    not_resident(),
+-                    &desc,
+-                    D3D12_RESOURCE_STATE_GENERIC_READ,
+-                    None,
+-                    &mut buffer,
+-                )
+-                .and_then(|()| {
+-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+-                    resident(&self.device, b)?;
+-                    b.Map(0, None, Some(&mut data))
+-                })
+-        };
+-        #[cfg(feature = "diagnostics")]
+-        if made.is_ok()
+-            && let Some(b) = &buffer
+-        {
+-            crate::book::made(b, || "an upload buffer".into());
+-        }
+-        match made {
+-            Ok(()) => Some((buffer?, data.cast())),
+-            Err(e) => {
+-                crate::residency::allocation_error(&e);
+-                tracing::warn!(error = %e, size, "no upload buffer");
+-                None
++        for attempt in 1..=2u8 {
++            let mut buffer: Option<ID3D12Resource> = None;
++            let mut data = std::ptr::null_mut();
++            // SAFETY: plain creation and mapping of an upload buffer.
++            let made = unsafe {
++                self.device
++                    .CreateCommittedResource(
++                        &heap,
++                        not_resident(),
++                        &desc,
++                        D3D12_RESOURCE_STATE_GENERIC_READ,
++                        None,
++                        &mut buffer,
++                    )
++                    .and_then(|()| {
++                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
++                        resident(&self.device, b)?;
++                        b.Map(0, None, Some(&mut data))
++                    })
++            };
++            #[cfg(feature = "diagnostics")]
++            if made.is_ok()
++                && let Some(b) = &buffer
++            {
++                crate::book::made(b, || "an upload buffer".into());
++            }
++            match made {
++                Ok(()) => {
++                    if attempt == 2 {
++                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
++                    }
++                    return Some((buffer?, data.cast()));
++                }
++                Err(e) => {
++                    crate::residency::allocation_error(&e);
++                    self.log_alloc_failure("upload_buffer", "UPLOAD", size, &e, attempt);
++                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
++                        emergency_reclaim(true, "upload_buffer E_OUTOFMEMORY");
++                        continue;
++                    }
++                    return None;
++                }
+             }
+         }
++        None
+     }
+ }
+ 
+@@ -11526,39 +11678,52 @@ impl Host {
+             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+             ..Default::default()
+         };
+-        let mut buffer: Option<ID3D12Resource> = None;
+-        let mut data = std::ptr::null_mut();
+-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+-        let made = unsafe {
+-            self.device
+-                .CreateCommittedResource(
+-                    &heap,
+-                    not_resident(),
+-                    &desc,
+-                    D3D12_RESOURCE_STATE_COMMON,
+-                    None,
+-                    &mut buffer,
+-                )
+-                .and_then(|()| {
+-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+-                    resident(&self.device, b)?;
+-                    mapped(&self.device)?;
+-                    b.Map(0, None, Some(&mut data))
+-                })
+-        };
+-        #[cfg(feature = "diagnostics")]
+-        if made.is_ok()
+-            && let Some(b) = &buffer
+-        {
+-            crate::book::made(b, || "a shared buffer".into());
+-        }
+-        match made {
+-            Ok(()) => Some((buffer?, data.cast())),
+-            Err(e) => {
+-                tracing::warn!(error = %e, size, "no shared buffer");
+-                None
++        for attempt in 1..=2u8 {
++            let mut buffer: Option<ID3D12Resource> = None;
++            let mut data = std::ptr::null_mut();
++            // SAFETY: plain creation and mapping of a CPU-visible buffer.
++            let made = unsafe {
++                self.device
++                    .CreateCommittedResource(
++                        &heap,
++                        not_resident(),
++                        &desc,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        None,
++                        &mut buffer,
++                    )
++                    .and_then(|()| {
++                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
++                        resident(&self.device, b)?;
++                        mapped(&self.device)?;
++                        b.Map(0, None, Some(&mut data))
++                    })
++            };
++            #[cfg(feature = "diagnostics")]
++            if made.is_ok()
++                && let Some(b) = &buffer
++            {
++                crate::book::made(b, || "a shared buffer".into());
++            }
++            match made {
++                Ok(()) => {
++                    if attempt == 2 {
++                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
++                    }
++                    return Some((buffer?, data.cast()));
++                }
++                Err(e) => {
++                    crate::residency::allocation_error(&e);
++                    self.log_alloc_failure("shared_buffer", "CUSTOM_L0_WRITE_BACK", size, &e, attempt);
++                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
++                        emergency_reclaim(true, "shared_buffer E_OUTOFMEMORY");
++                        continue;
++                    }
++                    return None;
++                }
+             }
+         }
++        None
+     }
+ 
+     /// Whether buffers can lie in the card's memory and be mapped by the CPU
+@@ -11667,30 +11832,43 @@ impl Host {
+             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+             ..Default::default()
+         };
+-        let mut buffer: Option<ID3D12Resource> = None;
+-        // SAFETY: plain creation of a device-local buffer.
+-        let made = unsafe {
+-            self.device.CreateCommittedResource(
+-                &heap,
+-                not_resident(),
+-                &desc,
+-                D3D12_RESOURCE_STATE_COMMON,
+-                None,
+-                &mut buffer,
+-            )
+-        };
+-        #[cfg(feature = "diagnostics")]
+-        if let Some(b) = &buffer {
+-            crate::book::made(b, || "an unordered access buffer".into());
+-        }
+-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+-        match made {
+-            Ok(()) => buffer,
+-            Err(e) => {
+-                tracing::warn!(error = %e, size, "no unordered-access buffer");
+-                None
++        for attempt in 1..=2u8 {
++            let mut buffer: Option<ID3D12Resource> = None;
++            // SAFETY: plain creation of a device-local buffer.
++            let made = unsafe {
++                self.device.CreateCommittedResource(
++                    &heap,
++                    not_resident(),
++                    &desc,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    None,
++                    &mut buffer,
++                )
++            };
++            #[cfg(feature = "diagnostics")]
++            if let Some(b) = &buffer {
++                crate::book::made(b, || "an unordered access buffer".into());
++            }
++            let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
++            match made {
++                Ok(()) => {
++                    if attempt == 2 {
++                        crate::telemetry::RECLAIM_RETRIES_OK.fetch_add(1, Ordering::Relaxed);
++                    }
++                    return buffer;
++                }
++                Err(e) => {
++                    crate::residency::allocation_error(&e);
++                    self.log_alloc_failure("uav_buffer", "DEFAULT_VRAM", size, &e, attempt);
++                    if attempt == 1 && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
++                        emergency_reclaim(true, "uav_buffer E_OUTOFMEMORY");
++                        continue;
++                    }
++                    return None;
++                }
+             }
+         }
++        None
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index f5d3b0a2..bd80f68c 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -278,6 +278,12 @@ impl Detached {
+     pub(crate) fn release_tables(&mut self) {
+         self._state.tables_done();
+     }
++
++    /// Gives the list's scratch chunks to the next lists once its submission has landed
++    /// ([`crate::host::HostList::release_scratch`]), like [`Self::release_tables`].
++    pub(crate) fn release_scratch(&self) {
++        self.host.release_scratch();
++    }
+ }
+ 
+ /// A host list that has run and waits to be used again, the bytes of
+@@ -309,6 +315,24 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
+ #[cfg(windows)]
+ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+ 
++/// Drop old excess lists under memory pressure. Recent lists and a small warm
++/// reserve stay reusable; only reset, GPU-complete lists live in IDLE.
++#[cfg(windows)]
++pub(crate) fn trim_idle(now: u64) {
++    let warm = if crate::residency::tight_host_ram() { 8 } else { 16 };
++    const REST_MS: u64 = 2_000;
++    let retired = {
++        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
++        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
++            .min(idle.0.len().saturating_sub(warm));
++        let retired: Vec<Idle> = idle.0.drain(..n).collect();
++        idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
++        retired
++    };
++    TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
++    drop(retired);
++}
++
+ // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+ // patch 13 (and the idle trim of its base).
+ 
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index b4e0802a..3c78d726 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -55,7 +55,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
+         let staging_limit = if crate::residency::critical_commit() {
+             0
+         } else if pressure {
+-            1
++            if crate::residency::tight_host_ram() { 0 } else { 1 }
++        } else if crate::residency::tight_host_ram() {
++            2
+         } else {
+             limit
+         };
+@@ -70,8 +72,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
+ }
+ 
+ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
++    const LOW_VRAM_BUDGET: u64 = 9 << 30;
+     match memory {
+-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
++        // On 8 GB cards (DXGI budget ~6.8-7.5 GiB), never hold 64 empty 64 MiB VRAM
++        // blocks (4 GiB) idle; keep at most SPARE (2 blocks = 128 MiB).
++        Some([budget, used, ..]) if keep && budget > LOW_VRAM_BUDGET && u128::from(used) * 100 < u128::from(budget) * 85 => {
++            SPARE_KEPT
++        }
+         _ => SPARE,
+     }
+ }
+@@ -950,9 +957,13 @@ mod tests {
+ 
+     #[test]
+     fn empty_blocks_stay_while_the_card_has_room() {
+-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
+-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
++        const GIB: u64 = 1 << 30;
++        // Cards with > 9 GiB budget keep SPARE_KEPT below 85 %.
++        assert_eq!(spares(Some([12 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
++        assert_eq!(spares(Some([12 * GIB, (12 * GIB) / 100 * 86, 0, 0]), true), SPARE);
++        assert_eq!(spares(Some([12 * GIB, 1 * GIB, 0, 0]), false), SPARE);
++        // 8 GB cards (<= 9 GiB budget) stay lean at SPARE even below 85 %.
++        assert_eq!(spares(Some([7 * GIB, 4 * GIB, 0, 0]), true), SPARE);
+         assert_eq!(spares(None, true), SPARE);
+     }
+ 
+diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
+index 0e701e5d..728da7f6 100644
+--- a/crates/victory-gpu/src/residency.rs
++++ b/crates/victory-gpu/src/residency.rs
+@@ -1,4 +1,5 @@
+ ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
++//! Tuned for both 16 GB RAM (tight) and 32 GB RAM (limited) Windows hosts with large pagefiles.
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+@@ -16,12 +17,14 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
+ }
+ 
+ // The texture sweep may run for seconds inside a single submitted frame.
+-static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
++static NEXT_MEM_SAMPLE: AtomicU64 = AtomicU64::new(0);
++static AVAILABLE_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
+ static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+ 
+ pub(crate) fn allocation_error(error: &windows::core::Error) {
+     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
++        crate::telemetry::OOM_ERRORS.fetch_add(1, Ordering::Relaxed);
+         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+     }
+ }
+@@ -42,17 +45,18 @@ pub(crate) fn upload_refused() -> bool {
+     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+ }
+ 
+-fn sample_commit(now: u64) -> u64 {
+-    let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
++fn sample_memory(now: u64) -> (u64, u64) {
++    let next = NEXT_MEM_SAMPLE.load(Ordering::Relaxed);
+     if now >= next
+-        && NEXT_COMMIT_SAMPLE
++        && NEXT_MEM_SAMPLE
+             .compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed)
+             .is_ok()
+         && let Some(status) = memory_status()
+     {
++        AVAILABLE_PHYS.store(status.ullAvailPhys, Ordering::Relaxed);
+         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+     }
+-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
++    (AVAILABLE_PHYS.load(Ordering::Relaxed), AVAILABLE_COMMIT.load(Ordering::Relaxed))
+ }
+ 
+ fn has_upload_reserve(commit: u64, bake: bool) -> bool {
+@@ -69,14 +73,31 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+     commit >= if bake { 256 * MIB } else { 1024 * MIB }
+ }
+ 
+-/// Leave commit for game allocations and submissions already in flight while
+-/// still letting bindless textures and one-shot material bakes upload.
++/// Physical-RAM admission guard for 16 GB systems with large pagefiles:
++/// without checking `ullAvailPhys`, a 32 GB pagefile keeps `ullAvailPageFile`
++/// high even while physical RAM is exhausted and thrashing the SSD.
++fn has_phys_reserve(phys: u64, bake: bool, growth: bool, tight: bool) -> bool {
++    if !tight {
++        return true;
++    }
++    let min_phys = match (growth, bake) {
++        (true, false) => 1536 * MIB,
++        (true, true) => 768 * MIB,
++        (false, false) => 512 * MIB,
++        (false, true) => 384 * MIB,
++    };
++    phys >= min_phys
++}
++
++/// Leave commit and physical RAM for game allocations and submissions already
++/// in flight while still letting bindless textures and one-shot material bakes upload.
+ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
+     let now = crate::host::coarse_ms();
+     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+         return false;
+     }
+-    has_upload_reserve(sample_commit(now), bake)
++    let (phys, commit) = sample_memory(now);
++    has_upload_reserve(commit, bake) && has_phys_reserve(phys, bake, false, tight_host_ram())
+ }
+ 
+ /// Whether the staging allocator may commit a brand-new OS upload buffer
+@@ -87,19 +108,43 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
+     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+         return false;
+     }
+-    has_growth_reserve(sample_commit(now), bake)
++    let (phys, commit) = sample_memory(now);
++    has_growth_reserve(commit, bake) && has_phys_reserve(phys, bake, true, tight_host_ram())
+ }
+ 
++/// True on <= 32 GiB RAM hosts.
+ pub(crate) fn limited_host_ram() -> bool {
+     static LIMITED: OnceLock<bool> = OnceLock::new();
+     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+ }
+ 
++/// True on <= 20 GiB RAM hosts (i.e., 16 GB RAM laptops/desktops).
++/// Opt-out via `VICTORY_LOW_RAM_MODE=0`, force-on via `VICTORY_LOW_RAM_MODE=1`.
++pub(crate) fn tight_host_ram() -> bool {
++    static TIGHT: OnceLock<bool> = OnceLock::new();
++    *TIGHT.get_or_init(|| {
++        if let Ok(v) = std::env::var("VICTORY_LOW_RAM_MODE") {
++            match v.trim() {
++                "0" => return false,
++                "1" => return true,
++                _ => {}
++            }
++        }
++        memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB)
++    })
++}
++
++#[cfg(test)]
+ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
++    next_pressure_for(was, physical, commit, false)
++}
++
++fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
++    let enter_phys = if tight { 3584 * MIB } else { 3 * GIB };
+     if was {
+         physical < 5 * GIB || commit < 6 * GIB
+     } else {
+-        physical <= 3 * GIB || commit <= 4 * GIB
++        physical <= enter_phys || commit <= 4 * GIB
+     }
+ }
+ 
+@@ -107,9 +152,11 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+ pub(crate) fn refresh() {
+     let Some(status) = memory_status() else { return };
+     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
++    AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
++    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
+     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+     let was = pressured();
+-    let pressure = next_pressure(was, physical, commit);
++    let pressure = next_pressure_for(was, physical, commit, tight_host_ram());
+     if pressure != was {
+         PRESSURED.store(pressure, Ordering::Relaxed);
+         if pressure {
+@@ -118,6 +165,7 @@ pub(crate) fn refresh() {
+                 frame = crate::frame::current(),
+                 physical_free_mib = physical >> 20,
+                 available_commit_mib = commit >> 20,
++                tight_ram = tight_host_ram(),
+                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
+@@ -139,18 +187,29 @@ pub(crate) fn pressured() -> bool {
+     PRESSURED.load(Ordering::Relaxed)
+ }
+ 
+-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
+-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
++/// True when OS commit headroom is critically low (< 1.5 GiB), physical RAM is
++/// critically low on a 16 GB system (< 1 GiB), or an allocation just failed with
++/// `E_OUTOFMEMORY`, requiring emergency throttling.
+ pub(crate) fn critical_commit() -> bool {
+     let now = crate::host::coarse_ms();
+-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
++    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
++        return true;
++    }
++    let (phys, commit) = sample_memory(now);
++    commit < 1536 * MIB || (tight_host_ram() && phys < GIB)
+ }
+ 
+ /// A soft per-frame admission limit. A single texture can cross it. The
+ /// queue retains unserved slots so they can be retried on later frames.
+ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
++    prefetch_limit_for(bytes, pressure, critical, limited, tight_host_ram(), staging)
++}
++
++fn prefetch_limit_for(bytes: u64, pressure: bool, critical: bool, limited: bool, tight: bool, staging: u64) -> u64 {
+     if critical {
+         bytes.min(16 << 20)
++    } else if tight && (pressure || staging >= 256 * MIB) {
++        bytes.min(32 << 20)
+     } else if pressure || (limited && staging >= GIB) {
+         bytes.min(64 << 20)
+     } else {
+@@ -177,6 +236,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn tight_ram_gates_growth_and_prefetch_by_physical_memory() {
++        assert!(!has_phys_reserve(1024 * MIB, false, true, true));
++        assert!(has_phys_reserve(1536 * MIB, false, true, true));
++        assert!(has_phys_reserve(768 * MIB, true, true, true));
++        assert!(!has_phys_reserve(400 * MIB, false, false, true));
++        assert!(has_phys_reserve(400 * MIB, true, false, true));
++        assert!(has_phys_reserve(100 * MIB, false, true, false));
++    }
++
+     #[test]
+     fn either_constraint_enters_pressure_and_both_must_recover() {
+         assert!(next_pressure(false, 12 * GIB, 4 * GIB));
+@@ -185,17 +254,19 @@ mod tests {
+         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
+         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
+         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
++        assert!(next_pressure_for(false, 3500 * MIB, 20 * GIB, true));
+     }
+ 
+     #[test]
+     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
+-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
+-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
+-        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
+-        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
+-        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
+-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
+-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
+-        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
++        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, false, GIB), 64 << 20);
++        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, false, GIB - 1), 512 << 20);
++        assert_eq!(prefetch_limit_for(512 << 20, false, false, false, false, 2 * GIB), 512 << 20);
++        assert_eq!(prefetch_limit_for(512 << 20, false, false, true, true, 256 * MIB), 32 << 20);
++        assert_eq!(prefetch_limit_for(0, true, true, false, false, 0), 0);
++        assert_eq!(prefetch_limit_for(8 << 20, true, true, false, false, 0), 8 << 20);
++        assert_eq!(prefetch_limit_for(512 << 20, true, false, false, false, 0), 64 << 20);
++        assert_eq!(prefetch_limit_for(512 << 20, true, true, false, false, 0), 16 << 20);
++        assert_eq!(prefetch_limit_for(192 << 20, false, false, false, false, 0), 192 << 20);
+     }
+ }
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index acd05929..e8bb9869 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -30,6 +30,8 @@ pub use victory_gpu::streamline;
+ pub use victory_gpu::save_share;
+ #[cfg(windows)]
+ pub use victory_gpu::reserve_upload_space;
++#[cfg(windows)]
++pub use modules::xmem::reserve_title_spare;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use victory_gpu::replay;
+ 
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 6c4f0f6c..10145448 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -68,6 +68,82 @@ const ADDRESS_32BIT: u64 = 4;
+ /// The host's write watching (not in windows-sys' memory module).
+ const MEM_WRITE_WATCH: u32 = 0x20_0000;
+ 
++/// Address space kept spare top-down in `[4 GiB, 2^40)` at start (zero RAM committed),
++/// given back if a large `XMemVirtualAlloc` reservation is refused (trustno1 f72cec77).
++static TITLE_SPARE: Mutex<usize> = Mutex::new(0);
++
++/// Reserves `TITLE_SPARE` (address space only; `VICTORY_TITLE_SPARE_MB`, default 8192, 0: off).
++pub fn reserve_title_spare() {
++    const MEM_TOP_DOWN: u32 = 0x10_0000;
++    let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
++        .ok()
++        .and_then(|v| v.trim().parse::<usize>().ok())
++        .unwrap_or(8192);
++    if mb == 0 {
++        return;
++    }
++    let (lowest, highest) = address_range(0);
++    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
++        LowestStartingAddress: lowest as *mut c_void,
++        HighestEndingAddress: highest as *mut c_void,
++        Alignment: 0,
++    };
++    let mut parameter = MEM_EXTENDED_PARAMETER::default();
++    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
++    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
++    // SAFETY: a fresh reservation; `requirements` outlives the call.
++    let at = unsafe {
++        VirtualAlloc2(
++            GetCurrentProcess(),
++            std::ptr::null(),
++            mb << 20,
++            MEM_RESERVE | MEM_TOP_DOWN,
++            PAGE_NOACCESS,
++            &mut parameter,
++            1,
++        )
++    };
++    if at.is_null() {
++        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
++        return;
++    }
++    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
++    tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
++}
++
++fn release_title_spare() -> bool {
++    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
++    if *spare == 0 {
++        return false;
++    }
++    // SAFETY: our own reservation, nothing committed in it.
++    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
++    *spare = 0;
++    freed
++}
++
++fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
++    const MEM_FREE: u32 = 0x1_0000;
++    let (mut at, mut best, mut runs) = (lowest, 0usize, 0usize);
++    while at < highest {
++        // SAFETY: plain output struct.
++        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++        let n = unsafe {
++            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
++        };
++        if n == 0 || info.RegionSize == 0 {
++            break;
++        }
++        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(highest);
++        if info.State == MEM_FREE {
++            runs += 1;
++            best = best.max(end - at);
++        }
++        at = end;
++    }
++    (best, runs)
++}
++
+ /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
+ /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
+ /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
+@@ -143,7 +219,7 @@ pub extern "system" fn XMemVirtualAlloc(
+     }
+     // SAFETY: the title's own arguments, cleaned of console bits; the
+     // parameter points at `requirements`, which outlives the call.
+-    let at = unsafe {
++    let mut at = unsafe {
+         VirtualAlloc2(
+             GetCurrentProcess(),
+             base,
+@@ -158,6 +234,35 @@ pub extern "system" fn XMemVirtualAlloc(
+             constrained.into(),
+         )
+     };
++    if at.is_null() && constrained {
++        let error = std::io::Error::last_os_error();
++        let (gap, runs) = largest_free_gap(lowest, highest);
++        let spare = release_title_spare();
++        if spare {
++            at = unsafe {
++                VirtualAlloc2(
++                    GetCurrentProcess(),
++                    base,
++                    size,
++                    kind,
++                    protect,
++                    &mut parameter,
++                    1,
++                )
++            };
++        }
++        tracing::warn!(
++            size,
++            kind = format_args!("{kind:#x}"),
++            flags = format_args!("{flags:#x}"),
++            %error,
++            largest_free_mb = gap >> 20,
++            free_runs = runs,
++            spare_given_back = spare,
++            at = format_args!("{at:p}"),
++            "XMemVirtualAlloc: no room at first in the title's window"
++        );
++    }
+     if at.is_null() {
+         let error = std::io::Error::last_os_error();
+         if kind & MEM_COMMIT != 0 {
+-- 
+2.56.0.windows.3
+

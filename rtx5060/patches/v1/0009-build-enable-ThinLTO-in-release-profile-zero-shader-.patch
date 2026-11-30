@@ -1,0 +1,25 @@
+From 8989ab404f984fe308b01ab9c9e93fd5d14e3cfd Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 03:08:19 +0300
+Subject: [PATCH 09/10] build: enable ThinLTO in release profile (zero shader
+ cache impact)
+
+---
+ Cargo.toml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 4e21b692..aec66d7e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -71,6 +71,7 @@ opt-level = 2
+ 
+ [profile.release]
+ debug = "line-tables-only"
++lto = "thin"
+ 
+ # The development build: release code generation plus the `diagnostics`
+ # feature (`cargo build --profile diag -p victory --features diagnostics`),
+-- 
+2.56.0.windows.3
+

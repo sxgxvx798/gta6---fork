@@ -1,0 +1,255 @@
+From 89d70ee3059086f183d05273fa07532ccf32312c Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 03:59:23 +0300
+Subject: [PATCH 1/4] fix(gpu): eliminate E_INVALIDARG in prelude by gating
+ aliasing barriers on pooled textures, respecting pool::waits(), and
+ separating staging deferral
+
+---
+ crates/victory-gpu/src/host.rs     | 21 +++++++-
+ crates/victory-gpu/src/pool.rs     | 82 +++++++++++++++++++++++++-----
+ crates/victory-gpu/src/resource.rs |  3 ++
+ crates/victory-gpu/src/texture.rs  |  4 +-
+ 4 files changed, 95 insertions(+), 15 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 87b87faa..3cd7fe89 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -7706,8 +7706,10 @@ impl HostList {
+             let key = std::sync::Arc::as_ptr(copy) as usize;
+             // A texture cut from a block may lie where another did: what the
+             // card holds of that one is done with before the first upload
+-            // into this one.
+-            if crate::pool::on() && *first_upload {
++            // into this one. Only placed pool textures may receive D3D12
++            // aliasing barriers; committed fallback textures fail Close() with
++            // E_INVALIDARG (0x80070057).
++            if *first_upload && crate::pool::is_pooled(&copy.texture) {
+                 aliasing.push(D3D12_RESOURCE_BARRIER {
+                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+@@ -7753,8 +7755,10 @@ impl HostList {
+         let (allocator, list) = (&*allocator, &*list);
+         // SAFETY: the prelude is not executing (every submission is waited
+         // for); the textures are live. A fresh allocator is new and empty.
++        let mut stage = "allocator.Reset";
+         let recorded = unsafe {
+             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
++                stage = "list.Reset";
+                 list.Reset(allocator, None)?;
+                 if !aliasing.is_empty() {
+                     list.ResourceBarrier(&aliasing);
+@@ -7771,10 +7775,23 @@ impl HostList {
+                 if !barriers.is_empty() {
+                     list.ResourceBarrier(&barriers);
+                 }
++                stage = "list.Close";
+                 list.Close()
+             })
+         };
+         if let Err(e) = recorded {
++            tracing::error!(
++                stage,
++                fresh,
++                aliasing = aliasing.len(),
++                to_copy = to_copy.len(),
++                syncs = syncs.len(),
++                uploads = uploads.len(),
++                barriers = barriers.len(),
++                hresult = format_args!("{:#010x}", e.code().0 as u32),
++                error = %e,
++                "host state prelude record failure detail"
++            );
+             fail(format_args!("a host state prelude did not record ({e})"));
+         }
+         list.cast().ok()
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 41809c3b..bad683a6 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -301,6 +301,13 @@ struct Pool<B> {
+     given: u64,
+ }
+ 
++/// A growth callback can defer before making a driver allocation. Only
++/// an allocation actually tried and refused starts the growth backoff.
++enum BlockGrowth<B> {
++    Deferred,
++    Attempted(Option<B>),
++}
++
+ impl<B: Clone> Pool<B> {
+     const fn new(most: usize) -> Pool<B> {
+         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+@@ -312,6 +319,16 @@ impl<B: Clone> Pool<B> {
+         self.take_ripe(len, align, now, Ripe::ALL, make)
+     }
+ 
++    fn take_with_growth(
++        &mut self,
++        len: u64,
++        align: u64,
++        now: u64,
++        make: impl FnMut() -> BlockGrowth<B>,
++    ) -> Option<(Piece, B, bool)> {
++        self.take_ripe_with_growth(len, align, now, Ripe::ALL, make)
++    }
++
+     /// The same from a block that is ripe, if one has room; `make` makes one
+     /// ahead too, when few are empty.
+     fn take_ripe(
+@@ -321,6 +338,17 @@ impl<B: Clone> Pool<B> {
+         now: u64,
+         ripe: Ripe,
+         mut make: impl FnMut() -> Option<B>,
++    ) -> Option<(Piece, B, bool)> {
++        self.take_ripe_with_growth(len, align, now, ripe, || BlockGrowth::Attempted(make()))
++    }
++
++    fn take_ripe_with_growth(
++        &mut self,
++        len: u64,
++        align: u64,
++        now: u64,
++        ripe: Ripe,
++        mut make: impl FnMut() -> BlockGrowth<B>,
+     ) -> Option<(Piece, B, bool)> {
+         if !ripe.pooled(len) {
+             return None;
+@@ -401,15 +429,18 @@ impl<B: Clone> Pool<B> {
+         Some((Piece { block: i, start, len }, block.memory.clone(), again))
+     }
+ 
+-    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
++    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> BlockGrowth<B>) -> Option<B> {
+         if now < self.retry_growth_at {
+             return None;
+         }
+-        let block = make();
+-        if block.is_none() {
+-            self.retry_growth_at = now.saturating_add(500);
++        match make() {
++            BlockGrowth::Deferred => None,
++            BlockGrowth::Attempted(Some(block)) => Some(block),
++            BlockGrowth::Attempted(None) => {
++                self.retry_growth_at = now.saturating_add(500);
++                None
++            }
+         }
+-        block
+     }
+ 
+     fn add(&mut self, memory: B, made: u64) -> usize {
+@@ -675,17 +706,19 @@ pub(crate) fn staging(
+     }
+     // Copies from a buffer begin at multiples of 512.
+     let bytes = bytes.next_multiple_of(512);
+-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
++    let (piece, memory, again) = lock(&STAGING).take_with_growth(bytes, 512, now(), || {
+         // Only gate speculative bindless prefetch on staging-pool growth
+         // headroom; table-bound textures and decoration bakes are sampled
+         // immediately and would otherwise read uninitialized/reused VRAM.
+         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+         if speculative && !crate::residency::allow_staging_growth(false) {
+-            return None;
++            return BlockGrowth::Deferred;
+         }
+-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+-        crate::host::name(&buffer, || "staging of textures (a block)".into());
+-        Some(Upload(buffer, data))
++        let made = host.upload_buffer(BLOCK).map(|(buffer, data)| {
++            crate::host::name(&buffer, || "staging of textures (a block)".into());
++            Upload(buffer, data)
++        });
++        BlockGrowth::Attempted(made)
+     })?;
+     let owned = StagingPiece(piece);
+     // SAFETY: the piece lies in the block's mapping.
+@@ -914,15 +947,29 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+     unseen.get(&raw).copied().filter(|&begun| begun > finished)
+ }
+ 
++const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
++
++/// Whether `texture` was placed inside a pool block (so D3D12 aliasing
++/// barriers are legal on it; committed fallback textures must not receive
++/// aliasing barriers or `ID3D12GraphicsCommandList::Close()` fails with
++/// `E_INVALIDARG (0x80070057)`).
++pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
++    if !on() {
++        return false;
++    }
++    let mut size = 0u32;
++    // SAFETY: querying presence with `None` writes only `size` and does not AddRef.
++    unsafe { texture.GetPrivateData(&RECLAIM_KEY, &mut size, None).is_ok() }
++}
++
+ /// Makes `texture` give `piece` back when the last reference to it goes.
+ fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
+-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
+     // SAFETY: a COM object of ours with one reference, which this takes and
+     // drops at the end; the texture takes its own.
+     unsafe {
+         let object = IUnknown::from_raw(made.cast());
+-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
++        if texture.SetPrivateDataInterface(&RECLAIM_KEY, &object).is_err() {
+             // Never given back: the piece stays taken, nothing is reused
+             // under a texture that may be alive.
+             std::mem::forget(object);
+@@ -1230,6 +1277,7 @@ mod tests {
+         };
+         // SAFETY: a valid description.
+         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
++        assert!(is_pooled(&t), "pooled placed texture must carry RECLAIM_KEY");
+         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
+         let resting = || lock(&TEXTURES).resting.len();
+         let before = resting();
+@@ -1260,4 +1308,14 @@ mod tests {
+             assert!(host.device.GetDeviceRemovedReason().is_ok());
+         }
+     }
++
++    #[test]
++    fn speculative_staging_deferral_leaves_required_growth_available() {
++        let mut pool = Pool::<u64>::new(STAGING_KEPT);
++        assert!(pool.take_with_growth(512, 512, 1000, || BlockGrowth::Deferred).is_none());
++        assert_eq!(pool.retry_growth_at, 0);
++        let (_, block, reused) = pool.take(512, 512, 1000, || Some(7)).unwrap();
++        assert_eq!(block, 7);
++        assert!(!reused);
++    }
+ }
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 939bcf1c..799ca5dd 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -3111,6 +3111,9 @@ fn host_texture_as(
+         });
+         return Some(t);
+     }
++    if crate::pool::waits() {
++        return None;
++    }
+     let mut texture: Option<ID3D12Resource> = None;
+     let made = if reserved {
+         // The card's own layout of 64 KiB tiles, which a reserved texture
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 4325fa9c..c15450dc 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -1219,7 +1219,9 @@ fn record_upload(
+     const COPY_DEST: u32 = 0x400;
+     // A texture cut from a block may lie where another did: what the card
+     // holds of that one is done with before the first upload into this one.
+-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
++    // Only placed pool textures may receive D3D12 aliasing barriers; committed
++    // textures fail Close() with E_INVALIDARG (0x80070057).
++    if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {
+         let aliasing = D3D12_RESOURCE_BARRIER {
+             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+-- 
+2.56.0.windows.3
+

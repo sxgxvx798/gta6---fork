@@ -1,0 +1,212 @@
+From 2553ad5e6925c5182ebc292120c5c0caea05e63b Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 05:49:06 +0300
+Subject: [PATCH 2/3] V4.2: port tapin 8GB VRAM & streaming fixes
+ (VICTORY_XMEM_USED=title, VICTORY_QUEUE_FRESH_FIRST,
+ VICTORY_RESIDENCY_PRIORITY)
+
+---
+ crates/victory-gpu/src/descriptor/host.rs | 28 ++++++++++++++++++++
+ crates/victory-gpu/src/host.rs            | 32 +++++++++++++++++++++++
+ crates/victory-gpu/src/resource.rs        |  4 +++
+ crates/victory-hle/src/modules/xmem.rs    | 29 +++++++++++++++++++-
+ 4 files changed, 92 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index eb07b093..fc497a7a 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1385,27 +1385,55 @@ impl Due {
+     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
+     /// each when they were taken.
+     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
++        self.ordered_as(max, fresh_first())
++    }
++
++    /// [`Due::ordered`]; with `fresh_first` ([`fresh_first`]) the slots
++    /// uploaded whole and only looked at again (they show their own texture
++    /// already) come after the slots never served, not before (ported from
++    /// victory-tapin `5244fd49`).
++    fn ordered_as(self, max: usize, fresh_first: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+         let Due { mut again, mut fresh } = self;
+         // By the number of the write, counted over the run.
+         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
++        let (rechecks, again): (Vec<_>, Vec<_>) =
++            if fresh_first { again.into_iter().partition(|a| a.3.is_some()) } else { (Vec::new(), again) };
+         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
+         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+         let (mut new, mut old) = (0, fresh.len());
+         while new < old && order.len() < max {
+             order.push((fresh[new].1, fresh[new].2));
++            known.push(None);
+             new += 1;
+             if new < old && order.len() < max {
+                 old -= 1;
+                 order.push((fresh[old].1, fresh[old].2));
++                known.push(None);
++            }
++        }
++        for &(_, index, write, checked) in &rechecks {
++            if order.len() >= max {
++                break;
+             }
++            order.push((index, write));
++            known.push(checked);
+         }
+         order.truncate(max);
++        known.truncate(order.len());
+         known.resize(order.len(), None);
+         (order, known)
+     }
+ }
+ 
++/// Whether the slots due are served with the ones never uploaded first and
++/// the slots only looked at again for a change last (`VICTORY_QUEUE_FRESH_FIRST=1`;
++/// off by default: those looked at again first, as before).
++pub(crate) fn fresh_first() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_FRESH_FIRST").is_some_and(|v| v == "1"))
++}
++
+ impl TextureQueue {
+     /// The entry of `index` if it is still the write the pass was handed.
+     fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 0353c94b..3a126cd8 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -412,6 +412,33 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+     }
+ }
+ 
++/// `VICTORY_RESIDENCY_PRIORITY=1` (off by default): marks render targets,
++/// depth, UAV textures, and card buffers `D3D12_RESIDENCY_PRIORITY_HIGH` so
++/// Windows demotes filled textures before frame-critical targets under VRAM
++/// pressure (ported from victory-tapin `5244fd49`).
++pub(crate) fn residency_priority() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
++}
++
++pub(crate) static PRIORITY_HIGH: [std::sync::atomic::AtomicU64; 2] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++pub(crate) fn keep_high(device: &ID3D12Device, object: &impl Interface) {
++    if !residency_priority() {
++        return;
++    }
++    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
++        PRIORITY_HIGH[1].fetch_add(1, Ordering::Relaxed);
++        return;
++    };
++    let objects = [Some(object)];
++    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
++    // SAFETY: one live object of the device's and its priority.
++    let done = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
++    PRIORITY_HIGH[usize::from(done.is_err())].fetch_add(1, Ordering::Relaxed);
++}
++
+ /// How many references are held on a host object (its COM count): ours
+ /// all, since the host's views and commands hold none. A buffer or texture
+ /// with one is held by its owner alone: no descriptor slot keeps it
+@@ -11977,6 +12004,11 @@ impl Host {
+                 crate::book::made(b, || "an unordered access buffer".into());
+             }
+             let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
++            if made.is_ok()
++                && let Some(b) = &buffer
++            {
++                keep_high(&self.device, b);
++            }
+             match made {
+                 Ok(()) => {
+                     if attempt == 2 {
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index f6c43e12..6b1469d0 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1857,6 +1857,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+         if host.filled {
+             KINDS[0].fetch_add(1, Relaxed);
+             KINDS[1].fetch_add(host.bytes, Relaxed);
++        } else if let Some(h) = crate::host::host() {
++            // Render targets, depth, and UAV textures: read/written every frame
++            // (`VICTORY_RESIDENCY_PRIORITY=1`).
++            crate::host::keep_high(&h.device, &host.texture);
+         }
+         if r.host.gone.load(Relaxed) {
+             KINDS[4].fetch_add(1, Relaxed);
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 10145448..b986b006 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -50,6 +50,26 @@ pub(crate) fn on_wine() -> bool {
+ /// Standard memory the title has handed to the system.
+ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+ 
++/// The title's own memory, for [`XMemGetWorkingSetStatistics`] under
++/// `VICTORY_XMEM_USED=title`: physical pages it holds now (count), and bytes
++/// it committed through [`XMemVirtualAlloc`] since the start (ported from
++/// victory-tapin `5244fd49`).
++static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
++static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
++
++/// What [`XMemGetWorkingSetStatistics`] reports as the title's use
++/// (`VICTORY_XMEM_USED`): `process` (default, as before) all our process has
++/// committed, or `title` the title's own physical pages and committed virtual
++/// memory, never more than the process's.
++fn used_is_title() -> bool {
++    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
++    *ON
++}
++
++fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
++    pages.saturating_mul(PAGE).saturating_add(committed).min(process)
++}
++
+ // Console additions to the host's flags.
+ /// 2 MiB pages; the host reads this bit as large pages, which need a
+ /// privilege.
+@@ -289,6 +309,9 @@ pub extern "system" fn XMemVirtualAlloc(
+     if !at.is_null() && !placeholder {
+         victory_gpu::title_memory_allocated(at as usize, size);
+     }
++    if !at.is_null() && kind & MEM_COMMIT != 0 {
++        TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
++    }
+     // Write-combined: memory the title's CPU writes and does not read.
+     if !at.is_null() && asked & 0x400 != 0 {
+         victory_gpu::title_memory_write_combined(at as usize, size);
+@@ -900,6 +923,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
+         // SAFETY: the title passes room for `n` page numbers.
+         unsafe { pages.add(index).write(first + index * FRAMES) };
+     }
++    TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
+     1
+ }
+ 
+@@ -919,6 +943,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
+     // Dropped without the lock: the last page of a section unmaps its window.
+     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+     drop(table);
++    let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(gone.len())));
+     drop(gone);
+     1
+ }
+@@ -2847,9 +2872,11 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
+     // SAFETY: our own process and a sized structure.
+     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
++    let process = counters.PagefileUsage;
++    let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process);
+     let stats = WorkingSet {
+         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+-        title_used: counters.PagefileUsage,
++        title_used: if used_is_title() { own } else { process },
+         gpu_optimal_limit: gpu_optimal,
+         ..Default::default()
+     };
+-- 
+2.56.0.windows.3
+

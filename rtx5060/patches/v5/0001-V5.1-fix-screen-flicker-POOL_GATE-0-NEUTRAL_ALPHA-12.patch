@@ -1,0 +1,117 @@
+From c717734abcc77d26d25dd8f804a63c93685b72f7 Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 06:43:56 +0300
+Subject: [PATCH 1/6] V5.1: fix screen flicker - POOL_GATE=0,
+ NEUTRAL_ALPHA=128, raised returned_idle thresholds to 95/90/83%
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- VICTORY_POOL_GATE=0 default: stop blocking new 64 MiB blocks when 551 MB
+  fragmentation keeps pool at 98% but leaves 18,315 textures homeless
+- VICTORY_NEUTRAL_ALPHA=128 default: opaque mid-grey placeholder instead of
+  transparent (V4's 8M+ neutral_standins with alpha=0 caused whole-screen
+  flicker as thousands of textures toggled visible/invisible each frame)
+- adaptive_returned_idle_ms thresholds 92→95%, 86→90%, 78→83%: keep VRAM
+  fuller longer before aggressive eviction, reducing wait_no_room stalls
+
+V4 measured: neutral_standins=8,073,063 over 20.9 min (6,431/s), tex_wait_no_room=18,315,
+pool fragmentation 551 MB (3,392 blocks holding 2,841 MB live)
+---
+ crates/victory-gpu/src/descriptor/host.rs | 11 +++++------
+ crates/victory-gpu/src/pool.rs            |  6 ++++--
+ crates/victory-gpu/src/resource.rs        | 21 ++++++++++-----------
+ 3 files changed, 19 insertions(+), 19 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index fc497a7a..e9ecdb12 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -421,13 +421,12 @@ fn note_before(index: u32, was: u64, by: &'static str) {
+ }
+ 
+ /// Alpha byte for the 1x1 neutral stand-in texture (`VICTORY_NEUTRAL_ALPHA`,
+-/// default `0`: transparent alpha so alpha-tested foliage leaf cards and
+-/// alpha-blended particles are cleanly discarded instead of rendering as solid
+-/// opaque grey triangles while their texture waits for upload; opaque surfaces
+-/// ignore alpha and still receive mid-grey RGB `0x80`. Set `128` for legacy
+-/// opaque-grey behavior).
++/// default `128`: opaque mid-grey so waiting textures show solid placeholder
++/// instead of flickering between transparent/visible when VRAM pool is full.
++/// Transparent `0` causes massive screen flicker with `tex_wait_no_room` spikes.
++/// Set `0` only if pool compaction eliminates waits).
+ fn neutral_alpha_from(raw: Option<&str>) -> u8 {
+-    raw.and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(0)
++    raw.and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(128)
+ }
+ 
+ fn neutral_alpha() -> u8 {
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index fc9d4186..28301ff6 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -114,10 +114,12 @@ pub(crate) fn on() -> bool {
+ }
+ 
+ /// Whether new 64 MiB texture blocks are gated by the card's real VRAM use
+-/// against the texture line (`VICTORY_POOL_GATE=0` disables; on by default).
++/// against the texture line (`VICTORY_POOL_GATE=1` enables; off by default on
++/// 8 GB cards to prevent `tex_wait_no_room` stalls when 551 MB fragmentation
++/// keeps pool at 98% but leaves textures homeless).
+ pub(crate) fn gate() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
++    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_some_and(|v| v == "1"))
+ }
+ 
+ /// Whether a piece is cut from the fullest block that has room for it
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 6b1469d0..31f9074c 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2446,10 +2446,9 @@ pub(crate) fn hold_until_ready() -> bool {
+ const RETURNED_IDLE_MS: u64 = 20_000;
+ 
+ /// Adaptive protection window for textures that already returned once after
+-/// eviction. On 8 GB cards, a fixed 20-second lock prevents abandoned-district
+-/// textures from freeing VRAM during fast driving. Scales smoothly with DXGI
+-/// VRAM utilization (`used / budget`) unless overridden via
+-/// `VICTORY_RETURNED_IDLE_MS`.
++/// eviction. Raised thresholds to 95%/90%/83% from 92%/86%/78% so VRAM stays
++/// fuller longer before aggressive eviction, reducing `tex_wait_no_room` stalls
++/// when pool fragmentation keeps budget at 98% with 551 MB stranded in holes.
+ #[cfg(any(windows, test))]
+ fn adaptive_returned_idle_ms_for(memory: Option<[u64; 4]>, override_ms: Option<u64>) -> u64 {
+     if let Some(ms) = override_ms {
+@@ -2458,11 +2457,11 @@ fn adaptive_returned_idle_ms_for(memory: Option<[u64; 4]>, override_ms: Option<u
+     match memory {
+         Some([budget, used, ..]) if budget > 0 => {
+             let pct = used.saturating_mul(100) / budget;
+-            if pct >= 92 {
++            if pct >= 95 {
+                 0
+-            } else if pct >= 86 {
++            } else if pct >= 90 {
+                 1_500
+-            } else if pct >= 78 {
++            } else if pct >= 83 {
+                 5_000
+             } else {
+                 RETURNED_IDLE_MS
+@@ -5684,9 +5683,9 @@ float4 lit() : SV_Target { return 1.0; }
+         let budget = 7000u64 << 20;
+         assert_eq!(adaptive_returned_idle_ms_for(None, None), 20_000);
+         assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5000 << 20, 0, 0]), None), 20_000); // 71%
+-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5600 << 20, 0, 0]), None), 5_000);  // 80%
+-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6160 << 20, 0, 0]), None), 1_500);  // 88%
+-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), None), 0);      // 93%
+-        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), Some(12_000)), 12_000);
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5900 << 20, 0, 0]), None), 5_000);  // 84%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6350 << 20, 0, 0]), None), 1_500);  // 91%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6680 << 20, 0, 0]), None), 0);      // 95%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6680 << 20, 0, 0]), Some(12_000)), 12_000);
+     }
+ }
+-- 
+2.56.0.windows.3
+

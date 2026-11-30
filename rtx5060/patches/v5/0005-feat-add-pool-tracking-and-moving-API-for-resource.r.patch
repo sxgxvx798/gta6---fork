@@ -1,0 +1,68 @@
+From 325e187a6f8494661639896ad1a206138af0ed0c Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 07:14:35 +0300
+Subject: [PATCH 5/6] feat: add pool tracking and moving() API for resource.rs
+ integration
+
+Added tracking() check and moving(hot_too) function that returns
+HashMap<host_texture_addr, class> where class is:
+- 1: texture in draining block (must move)
+- 2: texture in non-cold block when hot_too=true (move if over budget)
+
+Added Pool::moving() method that walks self.live map and checks
+block.draining flags to classify textures.
+
+This API will be called by resource.rs drain_moves() to identify
+which host textures need remapping to fuller blocks.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/pool.rs | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index d2021ed8..38676a11 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -179,6 +179,17 @@ pub(crate) fn note_moves(n: u64, bytes: u64, cold: u64, wrote: u64, slots: u64)
+     }
+ }
+ 
++fn tracking() -> bool {
++    drain_on()
++}
++
++pub(crate) fn moving(hot_too: bool) -> std::collections::HashMap<usize, u8> {
++    if !tracking() {
++        return Default::default();
++    }
++    lock(&TEXTURES).moving(hot_too)
++}
++
+ #[derive(Copy, Clone)]
+ struct CompactFill {
+     live: u64,
+@@ -804,6 +815,20 @@ impl<B: Clone> Pool<B> {
+             }
+         }
+     }
++
++    fn moving(&self, hot_too: bool) -> std::collections::HashMap<usize, u8> {
++        let mut out = std::collections::HashMap::new();
++        for (&host_addr, &(block, _)) in &self.live {
++            if let Some(b) = self.blocks.get(block).and_then(Option::as_ref) {
++                if b.draining != 0 {
++                    out.insert(host_addr, 1);
++                } else if hot_too {
++                    out.insert(host_addr, 2);
++                }
++            }
++        }
++        out
++    }
+ }
+ 
+ /// A pool's blocks at one moment: how many there are and how many of them
+-- 
+2.56.0.windows.3
+

@@ -1,0 +1,346 @@
+From d7dd1d556d24ddf22d4c61452aa1aeb2d43a08bf Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 04:02:12 +0300
+Subject: [PATCH 3/4] perf(16gb): eliminate 1Hz cache-nuking stutter loop with
+ two-tier hysteresis, warm reserves, cooldowns, and DLSS-G retention
+
+---
+ crates/victory-gpu/src/ahead.rs      | 11 +++++--
+ crates/victory-gpu/src/host.rs       | 21 ++++++++++---
+ crates/victory-gpu/src/host/send.rs  | 45 +++++++++++++++++++++++-----
+ crates/victory-gpu/src/list.rs       |  4 +--
+ crates/victory-gpu/src/pool.rs       | 25 +++++++++++++---
+ crates/victory-gpu/src/residency.rs  | 27 +++++++++++++----
+ crates/victory-gpu/src/streamline.rs | 25 +++++++++-------
+ 7 files changed, 120 insertions(+), 38 deletions(-)
+
+diff --git a/crates/victory-gpu/src/ahead.rs b/crates/victory-gpu/src/ahead.rs
+index 83ed6b70..849d3609 100644
+--- a/crates/victory-gpu/src/ahead.rs
++++ b/crates/victory-gpu/src/ahead.rs
+@@ -141,15 +141,20 @@ fn fill() {
+         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
+         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
+         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
++        let critical = crate::residency::critical_commit();
+         let pressured = crate::residency::pressured();
++        // Even under moderate pressure, keep a small warm floor (128 shared / 64 card = 12 MiB)
++        // so the submit thread does not stall on synchronous CreateCommittedResource calls.
++        let target_shared = if critical { 0 } else if pressured { want.min(128) } else { want };
++        let target_card = if critical { 0 } else if pressured { want.min(64) } else { want };
+         // On the card only while it has room to spare: a store there must not take what
+         // textures need (seven tenths of the budget; the title's own copies stop at eight).
+-        let card_room = !pressured
++        let card_room = !critical
+             && card_wanted
+             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+-        let (more_shared, more_card) = (!pressured && shared < want, card < want && card_room);
++        let (more_shared, more_card) = (shared < target_shared, card < target_card && card_room);
+         if !more_shared && !more_card {
+-            if !said && !pressured && shared >= want && (card >= want || !card_room) && card_wanted {
++            if !said && !critical && !pressured && shared >= want && (card >= want || !card_room) && card_wanted {
+                 said = true;
+                 let kept = first().min(kept_limit());
+                 tracing::info!(
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 3cd7fe89..65d8d570 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -460,13 +460,26 @@ fn sweep() {
+     #[cfg(feature = "diagnostics")]
+     crate::book::check();
+     crate::residency::refresh();
+-    if crate::residency::pressured() {
++    if crate::residency::critical_commit() {
+         if idle_reclaim() {
+             crate::list::trim_idle(now);
+         }
+         trim_spare_chunks();
+-        send::trim_spare();
++        send::trim_spare(true);
+         crate::ahead::trim();
++    } else if crate::residency::pressured() {
++        // Rate-limit gentle pressure trimming (15 s cooldown) and keep warm
++        // reserves intact so we never create a 1 Hz CreateCommittedResource
++        // stutter loop during active 3D gameplay.
++        static LAST_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let prev = LAST_TRIM.load(Ordering::Relaxed);
++        if now >= prev + 15_000 && LAST_TRIM.compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
++            if idle_reclaim() {
++                crate::list::trim_idle(now);
++            }
++            trim_spare_chunks();
++            send::trim_spare(false);
++        }
+     }
+     crate::pool::room(host().and_then(|h| h.video_memory()));
+     crate::pipeline::trim_library();
+@@ -500,7 +513,7 @@ pub(crate) fn emergency_reclaim(refused: bool, reason: &str) {
+         crate::list::trim_idle(now);
+     }
+     trim_spare_chunks();
+-    send::trim_spare();
++    send::trim_spare(true);
+     crate::ahead::trim();
+     crate::pool::room(memory);
+     crate::pipeline::trim_library();
+@@ -10111,7 +10124,7 @@ impl Host {
+         let shrink = idle_reclaim()
+             && crate::residency::pressured()
+             && wanted < capacity
+-            && now.saturating_sub(*large_at) >= 2_000;
++            && now.saturating_sub(*large_at) >= 15_000;
+         if grow || shrink {
+             if wanted == 0 {
+                 *buffer = None;
+diff --git a/crates/victory-gpu/src/host/send.rs b/crates/victory-gpu/src/host/send.rs
+index 8bf9856b..f55a1a1f 100644
+--- a/crates/victory-gpu/src/host/send.rs
++++ b/crates/victory-gpu/src/host/send.rs
+@@ -119,26 +119,55 @@ unsafe impl Send for Memory {}
+ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+ 
+ /// At most this much is kept (of the card's memory, with [`on_card`]).
+-/// On 16 GB RAM hosts (`tight_host_ram`), cap idle send upload storage to 192 MiB
+-/// instead of 768 MiB to prevent pinned RAM / Shared GPU memory bloat.
++/// Configurable via `VICTORY_CARD_WINDOW_UPLOAD_MB`; defaults to 128 MiB on
++/// 16 GB RAM hosts (`tight_host_ram`), 768 MiB on 32 GB+ hosts.
+ fn kept() -> u64 {
+     if on_card() {
+-        256 << 20
+-    } else if crate::residency::tight_host_ram() {
+-        192 << 20
++        return 256 << 20;
++    }
++    static CAP: OnceLock<Option<u64>> = OnceLock::new();
++    let explicit = *CAP.get_or_init(|| {
++        std::env::var("VICTORY_CARD_WINDOW_UPLOAD_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map(|mb| mb.clamp(32, 768) << 20)
++    });
++    if let Some(bytes) = explicit {
++        return bytes;
++    }
++    if crate::residency::tight_host_ram() {
++        128 << 20
+     } else {
+         768 << 20
+     }
+ }
+ 
+-/// Drops idle spare send-upload buffers when host memory is pressured or under OOM reclaim.
+-pub(super) fn trim_spare() {
++/// Drops idle spare send-upload buffers. When `all` is false (normal pressure),
++/// keeps up to 32 MiB warm so per-frame sends avoid CreateCommittedResource stalls;
++/// when `all` is true (critical commit / OOM reclaim), releases everything.
++pub(super) fn trim_spare(all: bool) {
++    const WARM_FLOOR: u64 = 32 << 20;
+     let freed = {
+         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+         if spare.is_empty() {
+             return;
+         }
+-        std::mem::take(&mut *spare)
++        if all {
++            std::mem::take(&mut *spare)
++        } else {
++            let mut kept_bytes = 0u64;
++            let mut drop_list = Vec::new();
++            let mut i = 0;
++            while i < spare.len() {
++                if kept_bytes + spare[i].size <= WARM_FLOOR {
++                    kept_bytes += spare[i].size;
++                    i += 1;
++                } else {
++                    drop_list.push(spare.swap_remove(i));
++                }
++            }
++            drop_list
++        }
+     };
+     drop(freed);
+ }
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index bd80f68c..f3891f06 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -319,8 +319,8 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+ /// reserve stay reusable; only reset, GPU-complete lists live in IDLE.
+ #[cfg(windows)]
+ pub(crate) fn trim_idle(now: u64) {
+-    let warm = if crate::residency::tight_host_ram() { 8 } else { 16 };
+-    const REST_MS: u64 = 2_000;
++    let warm = 16usize;
++    const REST_MS: u64 = 10_000;
+     let retired = {
+         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+         let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index bad683a6..fc9d4186 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -38,6 +38,20 @@ const STAGING_KEPT: usize = 8;
+ /// How many are kept now.
+ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+ 
++fn staging_keep_blocks() -> usize {
++    static BLOCKS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++    let explicit = *BLOCKS.get_or_init(|| {
++        std::env::var("VICTORY_STAGE_POOL_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map(|mb| ((mb << 20) / BLOCK) as usize)
++    });
++    if let Some(n) = explicit {
++        return n.min(STAGING_KEPT);
++    }
++    if crate::residency::tight_host_ram() { 2 } else { STAGING_KEPT }
++}
++
+ /// Sets how many empty blocks stay, by the card's memory (budget and use):
+ /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+ /// Asked once a second.
+@@ -52,14 +66,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
+         pool.reclaim(tick, limit, true);
+     }
+     if let Ok(mut pool) = STAGING.try_lock() {
++        let cap = staging_keep_blocks();
+         let staging_limit = if crate::residency::critical_commit() {
+             0
+         } else if pressure {
+-            if crate::residency::tight_host_ram() { 0 } else { 1 }
+-        } else if crate::residency::tight_host_ram() {
+-            2
++            // Keep at least 1 warm 64 MiB upload block during normal pressure
++            // so texture uploads do not stall every second on CreateCommittedResource
++            // + MakeResident (skornuta VICTORY_STAGE_POOL_MB=64 pattern).
++            1.min(cap)
+         } else {
+-            limit
++            limit.min(cap)
+         };
+         pool.reclaim(tick, staging_limit, true);
+     }
+@@ -315,6 +331,7 @@ impl<B: Clone> Pool<B> {
+ 
+     /// A piece of `len` bytes and the memory it lies in, and whether that
+     /// part was ever used before; `make` makes a block when none has room.
++    #[cfg(test)]
+     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+         self.take_ripe(len, align, now, Ripe::ALL, make)
+     }
+diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
+index 728da7f6..e47e7f28 100644
+--- a/crates/victory-gpu/src/residency.rs
++++ b/crates/victory-gpu/src/residency.rs
+@@ -140,11 +140,21 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+ }
+ 
+ fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
+-    let enter_phys = if tight { 3584 * MIB } else { 3 * GIB };
+-    if was {
++    if tight {
++        // On 16 GB Windows 11 systems running GTA VI, free physical RAM sits at
++        // 2.0-3.5 GiB in normal gameplay. Only enter pressure when physical RAM
++        // truly gets tight (<= 1.5 GiB) or OS commit drops <= 3 GiB, with clean
++        // hysteresis (exit >= 2.5 GiB phys and >= 4.5 GiB commit) to avoid 1 Hz
++        // cache-nuking oscillations.
++        if was {
++            physical < 2560 * MIB || commit < 4608 * MIB
++        } else {
++            physical <= 1536 * MIB || commit <= 3 * GIB
++        }
++    } else if was {
+         physical < 5 * GIB || commit < 6 * GIB
+     } else {
+-        physical <= enter_phys || commit <= 4 * GIB
++        physical <= 3 * GIB || commit <= 4 * GIB
+     }
+ }
+ 
+@@ -188,7 +198,7 @@ pub(crate) fn pressured() -> bool {
+ }
+ 
+ /// True when OS commit headroom is critically low (< 1.5 GiB), physical RAM is
+-/// critically low on a 16 GB system (< 1 GiB), or an allocation just failed with
++/// critically low on a 16 GB system (< 768 MiB), or an allocation just failed with
+ /// `E_OUTOFMEMORY`, requiring emergency throttling.
+ pub(crate) fn critical_commit() -> bool {
+     let now = crate::host::coarse_ms();
+@@ -196,7 +206,7 @@ pub(crate) fn critical_commit() -> bool {
+         return true;
+     }
+     let (phys, commit) = sample_memory(now);
+-    commit < 1536 * MIB || (tight_host_ram() && phys < GIB)
++    commit < 1536 * MIB || (tight_host_ram() && phys < 768 * MIB)
+ }
+ 
+ /// A soft per-frame admission limit. A single texture can cross it. The
+@@ -254,7 +264,12 @@ mod tests {
+         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
+         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
+         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+-        assert!(next_pressure_for(false, 3500 * MIB, 20 * GIB, true));
++        // Tight 16 GB hysteresis: normal 2.6 GiB free is NOT pressured; <= 1.5 GiB enters;
++        // stays pressured at 2.0 GiB; exits once >= 2.5 GiB phys and >= 4.5 GiB commit.
++        assert!(!next_pressure_for(false, 2600 * MIB, 20 * GIB, true));
++        assert!(next_pressure_for(false, 1400 * MIB, 20 * GIB, true));
++        assert!(next_pressure_for(true, 2000 * MIB, 20 * GIB, true));
++        assert!(!next_pressure_for(true, 2600 * MIB, 20 * GIB, true));
+     }
+ 
+     #[test]
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index 7a60702e..0b54bc3e 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -1997,6 +1997,9 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
+         spent(T_UPSCALE_LOCK, began);
+     }
+     let output = camera.output;
++    if output[0] == 0 || output[1] == 0 || camera.render[0] == 0 || camera.render[1] == 0 {
++        return Err(format!("invalid DLSS dimensions: render={:?} output={output:?}", camera.render));
++    }
+     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
+         if let Some(&(_, _, size)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
+             return size;
+@@ -2466,7 +2469,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+     let kept = if marking { Some(frame_token(sl, frame)?) } else { None };
+     let token = kept.as_ref().map_or(made_first, |kept| kept.token);
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+-    let on = if let Some((id, depth, motion, camera)) = fresh {
++    let on = if let Some((id, depth, motion, camera)) = fresh
++        && planes.size[0] > 0
++        && planes.size[1] > 0
++        && camera.render[0] > 0
++        && camera.render[1] > 0
++    {
+         PRESENTED_ID.store(id, Relaxed);
+         let plan = PLAN.get()?;
+         // (Frame generation reads the camera's planes and matrices: the
+@@ -2576,16 +2584,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+         }
+         options.num_frames_to_generate = generated;
+         FG_TIMES.store(generated + 1, Relaxed);
+-        // On <= 9 GiB VRAM budget cards (8 GB GPUs like RTX 5060), release DLSS-G
+-        // buffers when Frame Generation is toggled off unless VICTORY_DLSSG_RETAIN=1.
+-        let low_vram = crate::host::host()
+-            .and_then(|h| h.video_memory())
+-            .is_some_and(|[budget, ..]| budget > 0 && budget <= (9u64 << 30));
+-        let retain = match std::env::var("VICTORY_DLSSG_RETAIN").ok().as_deref().map(str::trim) {
+-            Some("1") => true,
+-            Some("0") => false,
+-            _ => !low_vram,
+-        };
++        // Retain DLSS-G VRAM buffers across brief non-upscaled frames (menus, loading
++        // screens, scene transitions) so Streamline does not destroy and recreate
++        // optical-flow allocations mid-gameplay (causing >100 ms stalls). Opt-out via
++        // VICTORY_DLSSG_RETAIN=0 if an explicit VRAM release on FG toggle-off is desired.
++        let retain = std::env::var("VICTORY_DLSSG_RETAIN").ok().as_deref().map(str::trim) != Some("0");
+         options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
+         options.num_back_buffers = 2;
+         options.color_width = planes.size[0];
+-- 
+2.56.0.windows.3
+

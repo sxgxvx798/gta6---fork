@@ -1,0 +1,165 @@
+From 79d0973f0d05203cb0f1ebe966fe158ccd790572 Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 05:47:24 +0300
+Subject: [PATCH 1/3] V4.1: neutral stand-in alpha=0 for foliage/particles +
+ adaptive RETURNED_IDLE_MS
+
+---
+ crates/victory-gpu/src/descriptor/host.rs | 31 +++++++++++-
+ crates/victory-gpu/src/resource.rs        | 58 +++++++++++++++++++++--
+ 2 files changed, 83 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 3eb17949..eb07b093 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -420,7 +420,23 @@ fn note_before(index: u32, was: u64, by: &'static str) {
+     }
+ }
+ 
+-/// A 1x1 gray texture, in the place of one that is not there yet.
++/// Alpha byte for the 1x1 neutral stand-in texture (`VICTORY_NEUTRAL_ALPHA`,
++/// default `0`: transparent alpha so alpha-tested foliage leaf cards and
++/// alpha-blended particles are cleanly discarded instead of rendering as solid
++/// opaque grey triangles while their texture waits for upload; opaque surfaces
++/// ignore alpha and still receive mid-grey RGB `0x80`. Set `128` for legacy
++/// opaque-grey behavior).
++fn neutral_alpha_from(raw: Option<&str>) -> u8 {
++    raw.and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(0)
++}
++
++fn neutral_alpha() -> u8 {
++    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *ALPHA.get_or_init(|| neutral_alpha_from(std::env::var("VICTORY_NEUTRAL_ALPHA").ok().as_deref()))
++}
++
++/// A 1x1 gray texture (RGBA = `0x80, 0x80, 0x80, neutral_alpha()`), in the
++/// place of one that is not there yet.
+ fn neutral() -> Option<&'static ID3D12Resource> {
+     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+     TEXTURE
+@@ -428,10 +444,12 @@ fn neutral() -> Option<&'static ID3D12Resource> {
+             let host = host()?;
+             let device = &host.device;
+             let (from, data) = host.upload_buffer(256)?;
++            let pixel: [u8; 4] = [0x80, 0x80, 0x80, neutral_alpha()];
+             // SAFETY: the buffer's mapping; plain creation and recording,
+             // waited for before what it names goes.
+             unsafe {
+-                std::ptr::write_bytes(data, 0x80, 256);
++                std::ptr::write_bytes(data, 0, 256);
++                std::ptr::copy_nonoverlapping(pixel.as_ptr(), data, 4);
+                 let mut made: Option<ID3D12Resource> = None;
+                 device
+                     .CreateCommittedResource(
+@@ -5906,6 +5924,15 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn neutral_alpha_defaults_to_transparent_for_foliage_and_particles() {
++        assert_eq!(neutral_alpha_from(None), 0);
++        assert_eq!(neutral_alpha_from(Some("0")), 0);
++        assert_eq!(neutral_alpha_from(Some("128")), 128);
++        assert_eq!(neutral_alpha_from(Some("255")), 255);
++        assert_eq!(neutral_alpha_from(Some("invalid")), 0);
++    }
++
+     /// Memory past the levels a slot's view shows is not its texture's.
+     #[test]
+     fn a_view_of_smaller_levels_is_not_told_of_memory_past_them() {
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index ce9c9a91..f6c43e12 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2438,9 +2438,45 @@ pub(crate) fn hold_until_ready() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_HOLD_UNTIL_READY").is_none_or(|v| v != "0"))
+ }
+ 
+-#[cfg(windows)]
++#[cfg(any(windows, test))]
+ const RETURNED_IDLE_MS: u64 = 20_000;
+ 
++/// Adaptive protection window for textures that already returned once after
++/// eviction. On 8 GB cards, a fixed 20-second lock prevents abandoned-district
++/// textures from freeing VRAM during fast driving. Scales smoothly with DXGI
++/// VRAM utilization (`used / budget`) unless overridden via
++/// `VICTORY_RETURNED_IDLE_MS`.
++#[cfg(any(windows, test))]
++fn adaptive_returned_idle_ms_for(memory: Option<[u64; 4]>, override_ms: Option<u64>) -> u64 {
++    if let Some(ms) = override_ms {
++        return ms;
++    }
++    match memory {
++        Some([budget, used, ..]) if budget > 0 => {
++            let pct = used.saturating_mul(100) / budget;
++            if pct >= 92 {
++                0
++            } else if pct >= 86 {
++                1_500
++            } else if pct >= 78 {
++                5_000
++            } else {
++                RETURNED_IDLE_MS
++            }
++        }
++        _ => RETURNED_IDLE_MS,
++    }
++}
++
++#[cfg(windows)]
++fn returned_idle_ms(memory: Option<[u64; 4]>) -> u64 {
++    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    let ov = *OVERRIDE.get_or_init(|| {
++        std::env::var("VICTORY_RETURNED_IDLE_MS").ok().and_then(|s| s.trim().parse::<u64>().ok())
++    });
++    adaptive_returned_idle_ms_for(memory, ov)
++}
++
+ /// Since the start: host copies let go again after they came back once, and their bytes.
+ #[cfg(windows)]
+ pub(crate) static LET_GO_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+@@ -2480,10 +2516,13 @@ pub(crate) fn let_go_idle() {
+     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+     let all = textures();
+     let hold = hold_until_ready();
++    let returned_ms = returned_idle_ms(memory);
+     let idle_for = |r: &Resource| {
+-        if hold && r.host.gone.load(Relaxed) { idle_ms.max(RETURNED_IDLE_MS) } else { idle_ms }
++        if hold && r.host.gone.load(Relaxed) { idle_ms.max(returned_ms) } else { idle_ms }
+     };
+-    // With a limit, the longest idle first (returned copies go last: bit 63).
++    // With a limit, the longest idle first (returned copies go last when
++    // protection is active; under severe VRAM pressure >= 92%, returned_ms == 0
++    // so abandoned-district textures evict by true age).
+     let mut by_age: Vec<(u64, usize)> = Vec::new();
+     if most != u64::MAX {
+         for &at in all.iter() {
+@@ -2491,7 +2530,7 @@ pub(crate) fn let_go_idle() {
+             let r = unsafe { &*(at as *const Resource) };
+             let used = r.host.used.load(Relaxed);
+             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_for(r), IDLE_FRAMES) {
+-                let returned = hold && r.host.gone.load(Relaxed);
++                let returned = hold && returned_ms > 0 && r.host.gone.load(Relaxed);
+                 by_age.push((u64::from(returned) << 63 | used & 0xffff_ffff, at));
+             }
+         }
+@@ -5635,4 +5674,15 @@ float4 lit() : SV_Target { return 1.0; }
+         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
+         resource_release(view);
+     }
++
++    #[test]
++    fn returned_idle_ms_adapts_to_vram_pressure() {
++        let budget = 7000u64 << 20;
++        assert_eq!(adaptive_returned_idle_ms_for(None, None), 20_000);
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5000 << 20, 0, 0]), None), 20_000); // 71%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5600 << 20, 0, 0]), None), 5_000);  // 80%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6160 << 20, 0, 0]), None), 1_500);  // 88%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), None), 0);      // 93%
++        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), Some(12_000)), 12_000);
++    }
+ }
+-- 
+2.56.0.windows.3
+

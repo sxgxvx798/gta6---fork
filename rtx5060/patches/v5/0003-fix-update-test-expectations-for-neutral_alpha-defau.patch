@@ -1,0 +1,51 @@
+From fe5281eb3c43039a2ffacd418f80e69a39a240ff Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 07:01:44 +0300
+Subject: [PATCH 3/6] fix: update test expectations for neutral_alpha default
+ change and guard wide_each against n=0
+
+- Changed neutral_alpha test to expect new default 128 instead of 0
+- Added early return in wide_each when n=0 to prevent division by zero
+- Both changes reflect V5.1 neutral_alpha fix (opaque grey placeholder stops flicker)
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/descriptor/host.rs | 4 ++--
+ crates/victory-gpu/src/shadow.rs          | 3 +++
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index e9ecdb12..24be5c26 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5953,11 +5953,11 @@ mod tests {
+ 
+     #[test]
+     fn neutral_alpha_defaults_to_transparent_for_foliage_and_particles() {
+-        assert_eq!(neutral_alpha_from(None), 0);
++        assert_eq!(neutral_alpha_from(None), 128);
+         assert_eq!(neutral_alpha_from(Some("0")), 0);
+         assert_eq!(neutral_alpha_from(Some("128")), 128);
+         assert_eq!(neutral_alpha_from(Some("255")), 255);
+-        assert_eq!(neutral_alpha_from(Some("invalid")), 0);
++        assert_eq!(neutral_alpha_from(Some("invalid")), 128);
+     }
+ 
+     /// Memory past the levels a slot's view shows is not its texture's.
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 4f7c4926..4de7b197 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1997,6 +1997,9 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+ /// this one, the next number to whichever is free: for thousands of small
+ /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
++    if n == 0 {
++        return;
++    }
+     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+     let work = Arc::new(work);
+     let threads = (wide_threads() + 1).min(n);
+-- 
+2.56.0.windows.3
+

@@ -1,0 +1,156 @@
+From 6f7f613b54be71198579b1fa7d3cb8fb14fac7d4 Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 03:07:17 +0300
+Subject: [PATCH 04/10] streamline: enable presentCommon GC proxy by default
+ for DLSS, handle eWarnOutOfVRAM (39) with reclaim, release DLSS-G VRAM on
+ 8GB, adaptive 3X room & --no-menu-override
+
+---
+ apps/victory/src/play.rs             | 37 ++++++++++++++++++++++------
+ crates/victory-gpu/src/streamline.rs | 29 +++++++++++++++++++---
+ 2 files changed, 55 insertions(+), 11 deletions(-)
+
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index e37d1bfb..acbe5e5d 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -141,12 +141,18 @@ const KEPT: &[&str] = &[
+ const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
+ 
+ const RESOLUTIONS: [&str; 5] = ["1440", "1080to1440", "4k", "wide", "ultrawide"];
+-const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
++const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
+ /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
+ /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
+ /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
+ /// start, 0xc0000094, a division by zero in the title, 2026-11-28).
+-const S_SIZES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
++const S_SIZES: [(&str, &str); 5] = [
++    ("1080", "dlaa"),
++    ("720", "quality"),
++    ("626", "balanced"),
++    ("540", "performance"),
++    ("360", "ultraperformance"),
++];
+ 
+ #[derive(clap::Args, Clone, Debug)]
+ pub(crate) struct Play {
+@@ -195,6 +201,10 @@ pub(crate) struct Play {
+     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
+     #[arg(long)]
+     pub(crate) preload: bool,
++    /// Ignore saved F1 menu overrides (`victory-settings.txt`) for this launch so
++    /// launcher scripts and A/B benchmarks run with exact CLI flags.
++    #[arg(long)]
++    no_menu_override: bool,
+ }
+ 
+ /// What a preload is, said before it begins.
+@@ -357,10 +367,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
+         if let Some(x) = framegen_x {
+             set("VICTORY_FRAMEGEN", "1");
+             set("VICTORY_FRAMEGEN_X", &x.to_string());
+-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
+-            // otherwise fills with textures: on from the start it is left a fifth of the
+-            // budget; ready but off, a little less is held back.
+-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
++            // Frame generation takes 1.2 to 2.0 GB of VRAM (3X+ needs extra headroom
++            // on 8 GB GPUs): leave 24 % for 3X+, 20 % for 2X, 14 % when ready-off.
++            let room_pct = if !framegen {
++                "86"
++            } else if x >= 3 {
++                "76"
++            } else {
++                "80"
++            };
++            set("VICTORY_TEXTURE_ROOM_PERCENT", room_pct);
+         }
+     }
+     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
+@@ -863,7 +879,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+     let home = home()?;
+     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
+     let menu_file = home.join("victory-settings.txt");
+-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
++    let menu = if o.no_menu_override {
++        Vec::new()
++    } else {
++        parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default())
++    };
+     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+     if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
+         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
+@@ -1006,6 +1026,7 @@ mod tests {
+             fps: 1000,
+             more: Vec::new(),
+             preload: false,
++            no_menu_override: false,
+         }
+     }
+ 
+@@ -1128,7 +1149,7 @@ mod tests {
+         // the Series S profile has no picture size of its own
+         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
+         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
+-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
++        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("76"));
+         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
+         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
+         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index 7aa7c063..7a60702e 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -152,7 +152,10 @@ impl Asked {
+             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
+             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
+             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
+-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
++            // Enable Streamline present proxy by default whenever DLSS runs without
++            // DLSS FrameGen so presentCommon() runs every frame and Streamline's GC
++            // frees retired resources (opt-out via VICTORY_STREAMLINE_PRESENT=0).
++            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
+             reflex,
+             rr: on("VICTORY_DLSS_RR"),
+             fsr_framegen,
+@@ -2061,7 +2064,17 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
+     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
+     // The last call that reads the token has returned.
+     drop(token);
+-    if code != 0 {
++    // In NVIDIA Streamline commonInterface.cpp (`slEvaluateFeatureInternal`),
++    // code 39 (`Result::eWarnOutOfVRAM`) is ONLY returned AFTER DLSS evaluation
++    // succeeded (`res == Result::eOk`). Treat it as a warning, shed idle memory,
++    // and keep `output_written` intact rather than discarding the upscale.
++    if code == 39 {
++        let warns = crate::telemetry::SL_VRAM_WARNS.fetch_add(1, Relaxed) + 1;
++        if warns <= 3 || warns.is_power_of_two() || warns % 120 == 0 {
++            tracing::warn!(id, warns, "DLSS: slEvaluateFeature returned warning: out of VRAM (39); upscale recorded, reclaiming idle memory");
++        }
++        crate::host::emergency_reclaim(false, "Streamline slEvaluateFeature eWarnOutOfVRAM");
++    } else if code != 0 {
+         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+     }
+     if let Some(began) = began {
+@@ -2563,7 +2576,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
+         }
+         options.num_frames_to_generate = generated;
+         FG_TIMES.store(generated + 1, Relaxed);
+-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
++        // On <= 9 GiB VRAM budget cards (8 GB GPUs like RTX 5060), release DLSS-G
++        // buffers when Frame Generation is toggled off unless VICTORY_DLSSG_RETAIN=1.
++        let low_vram = crate::host::host()
++            .and_then(|h| h.video_memory())
++            .is_some_and(|[budget, ..]| budget > 0 && budget <= (9u64 << 30));
++        let retain = match std::env::var("VICTORY_DLSSG_RETAIN").ok().as_deref().map(str::trim) {
++            Some("1") => true,
++            Some("0") => false,
++            _ => !low_vram,
++        };
++        options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
+         options.num_back_buffers = 2;
+         options.color_width = planes.size[0];
+         options.color_height = planes.size[1];
+-- 
+2.56.0.windows.3
+

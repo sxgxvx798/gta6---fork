@@ -1,0 +1,132 @@
+From 2644f70dee49295ae14a81ecd8287c82a1cd1e37 Mon Sep 17 00:00:00 2001
+From: victory-5060-dev <victory-5060-dev@local>
+Date: Mon, 30 Nov 2026 05:50:41 +0300
+Subject: [PATCH 3/3] V4.3: shared-GPU-memory pressure hysteresis + accurate
+ stall attribution (no soft-fault mislabeling)
+
+---
+ crates/victory-gpu/src/residency.rs | 35 ++++++++++++++++++++++++-----
+ crates/victory-gpu/src/telemetry.rs | 18 +++++++++------
+ 2 files changed, 40 insertions(+), 13 deletions(-)
+
+diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
+index d269ace9..5f21f633 100644
+--- a/crates/victory-gpu/src/residency.rs
++++ b/crates/victory-gpu/src/residency.rs
+@@ -124,16 +124,24 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+     next_pressure_for(was, physical, commit, false)
+ }
+ 
++#[cfg(test)]
+ fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
++    next_pressure_with_shared(was, physical, commit, 0, tight)
++}
++
++fn next_pressure_with_shared(was: bool, physical: u64, commit: u64, shared_gpu: u64, tight: bool) -> bool {
+     if tight {
+         // On 16 GB Windows 11 with Memory Compression ON, `ullAvailPhys` normally
+         // sits at 200-600 MiB during open-world play while Standby/Compressed RAM
+-        // and the pagefile back 20+ GiB of free commit. Only enter soft pressure
+-        // when commit drops <= 3 GiB or free physical pages are near-zero (<= 192 MiB).
++        // and the pagefile back 20+ GiB of free commit. Enter soft pressure when
++        // commit <= 3 GiB, free physical <= 192 MiB, OR DXGI Shared GPU Memory
++        // crosses 4 GiB (indicating VRAM-to-RAM spillover on an 8 GB GPU).
++        // Exit with generous hysteresis (commit >= 4.5 GiB, phys >= 384 MiB,
++        // shared GPU < 3.5 GiB) so idle pools trim cleanly without 1 Hz thrashing.
+         if was {
+-            physical < 384 * MIB || commit < 4608 * MIB
++            physical < 384 * MIB || commit < 4608 * MIB || shared_gpu >= 3584 * MIB
+         } else {
+-            physical <= 192 * MIB || commit <= 3 * GIB
++            physical <= 192 * MIB || commit <= 3 * GIB || shared_gpu >= 4096 * MIB
+         }
+     } else if was {
+         physical < 5 * GIB || commit < 6 * GIB
+@@ -146,11 +154,14 @@ fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool
+ pub(crate) fn refresh() {
+     let Some(status) = memory_status() else { return };
+     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
++    let shared_gpu = crate::host::host()
++        .and_then(|h| h.video_memory())
++        .map_or(0, |m| m[3]);
+     AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
+     AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
+     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+     let was = pressured();
+-    let pressure = next_pressure_for(was, physical, commit, tight_host_ram());
++    let pressure = next_pressure_with_shared(was, physical, commit, shared_gpu, tight_host_ram());
+     if pressure != was {
+         PRESSURED.store(pressure, Ordering::Relaxed);
+         if pressure {
+@@ -159,6 +170,7 @@ pub(crate) fn refresh() {
+                 frame = crate::frame::current(),
+                 physical_free_mib = physical >> 20,
+                 available_commit_mib = commit >> 20,
++                shared_gpu_mib = shared_gpu >> 20,
+                 tight_ram = tight_host_ram(),
+                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+@@ -167,7 +179,12 @@ pub(crate) fn refresh() {
+                 "host memory pressure: limiting texture prefetch and idle upload storage"
+             );
+         } else {
+-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
++            tracing::info!(
++                physical_free_mib = physical >> 20,
++                available_commit_mib = commit >> 20,
++                shared_gpu_mib = shared_gpu >> 20,
++                "host memory pressure cleared"
++            );
+         }
+     }
+ }
+@@ -245,6 +262,12 @@ mod tests {
+         assert!(next_pressure_for(false, 180 * MIB, 20 * GIB, true));
+         assert!(next_pressure_for(true, 300 * MIB, 20 * GIB, true));
+         assert!(!next_pressure_for(true, 400 * MIB, 20 * GIB, true));
++        // Shared GPU memory spillover hysteresis on 16 GB + 8 GB VRAM:
++        // enters at >= 4096 MiB shared GPU use, exits below 3584 MiB.
++        assert!(!next_pressure_with_shared(false, 600 * MIB, 15 * GIB, 3900 * MIB, true));
++        assert!(next_pressure_with_shared(false, 600 * MIB, 15 * GIB, 4200 * MIB, true));
++        assert!(next_pressure_with_shared(true, 600 * MIB, 15 * GIB, 3700 * MIB, true));
++        assert!(!next_pressure_with_shared(true, 600 * MIB, 15 * GIB, 3400 * MIB, true));
+     }
+ 
+     #[test]
+diff --git a/crates/victory-gpu/src/telemetry.rs b/crates/victory-gpu/src/telemetry.rs
+index b02d070d..78106172 100644
+--- a/crates/victory-gpu/src/telemetry.rs
++++ b/crates/victory-gpu/src/telemetry.rs
+@@ -178,18 +178,22 @@ pub(crate) fn record(w: FrameWindow) {
+         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
+         let n = STALL_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+         if n <= 10 || n.is_multiple_of(15) {
+-            let cause = if page_faults_s >= 10_000 {
+-                "paging/page_faults"
+-            } else if w.gpu_wait_ms >= 20.0 {
++            // Note: `page_faults_s` from PROCESS_MEMORY_COUNTERS_EX counts BOTH
++            // soft faults (write-watch / guard faults) and hard faults; check
++            // measured CPU/GPU stages first so normal guard-fault traffic is
++            // not misattributed as disk paging.
++            let cause = if w.gpu_wait_ms >= 20.0 {
+                 "gpu_fence_wait"
++            } else if w.copy_ms >= 20.0 {
++                "buffer_copy"
++            } else if w.cpu_submit_ms >= 30.0 {
++                "cpu_submit"
+             } else if w.tex_ms >= 15.0 {
+                 "texture_upload"
+-            } else if w.cpu_submit_ms >= 25.0 {
+-                "cpu_submit"
+-            } else if w.copy_ms >= 15.0 {
+-                "buffer_copy"
+             } else if w.readback_ms >= 15.0 {
+                 "gpu_readback"
++            } else if page_faults_s >= 100_000 {
++                "page_fault_storm_soft_or_hard"
+             } else {
+                 "title_or_streamline"
+             };
+-- 
+2.56.0.windows.3
+
