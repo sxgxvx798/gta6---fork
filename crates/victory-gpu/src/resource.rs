@@ -2372,6 +2372,23 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// Whether a waiting/evicted texture slot shows the neutral stand-in texture
+/// instead of a null view (solid black) and whether a copy that already came
+/// back once is protected for [`RETURNED_IDLE_MS`] and evicted last (`837b4881`,
+/// `2ca4dd49`). On by default; opt-out via `VICTORY_HOLD_UNTIL_READY=0`.
+#[cfg(windows)]
+pub(crate) fn hold_until_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOLD_UNTIL_READY").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+const RETURNED_IDLE_MS: u64 = 20_000;
+
+/// Since the start: host copies let go again after they came back once, and their bytes.
+#[cfg(windows)]
+pub(crate) static LET_GO_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2406,15 +2423,20 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
+    let hold = hold_until_ready();
+    let idle_for = |r: &Resource| {
+        if hold && r.host.gone.load(Relaxed) { idle_ms.max(RETURNED_IDLE_MS) } else { idle_ms }
+    };
+    // With a limit, the longest idle first (returned copies go last: bit 63).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_for(r), IDLE_FRAMES) {
+                let returned = hold && r.host.gone.load(Relaxed);
+                by_age.push((u64::from(returned) << 63 | used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
@@ -2449,6 +2471,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
+        let idle_ms = idle_for(r);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
@@ -2476,7 +2499,10 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
+            if r.host.gone.swap(true, Relaxed) {
+                LET_GO_AGAIN[0].fetch_add(1, Relaxed);
+                LET_GO_AGAIN[1].fetch_add(host.bytes, Relaxed);
+            }
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2706,13 +2732,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     for at in oldest_covering(copies, need) {
         // SAFETY: as above (the table is held).
         let r = unsafe { &*(at as *const Resource) };
-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
+        let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
-            });
+            let idle = !busy
+                && made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
+                });
             if idle {
                 // As the sweep lets a copy go (`let_go_idle`).
                 crate::texture::unstage(at as This);

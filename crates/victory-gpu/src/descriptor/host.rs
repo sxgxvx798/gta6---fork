@@ -109,6 +109,15 @@ impl Made {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Made::lock`] if no other thread holds it now; `None` if one does.
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -687,6 +696,16 @@ pub(crate) enum Rule {
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
+/// Whether one of two spans starts inside the other's head: its first
+/// [`HEAD`] bytes, or all of it where it is shorter than that. The title
+/// packs its smallest textures back to back (colour tables of 256 bytes,
+/// sixteen to a 4 KiB block): they start well within [`HEAD`] of one
+/// another and share no byte (`71add4c9`).
+fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    let (low, low_end, high) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
+    high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
+}
+
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
@@ -724,7 +743,10 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        // A view at address 0 describes no memory (the title writes views of
+        // nothing, each with its own size): nothing can be there with it,
+        // and it takes no other view's place.
+        if end <= start || start == 0 {
             return Vec::new();
         }
         let rule = self.rule;
@@ -733,6 +755,7 @@ impl Spans {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|&(&at, span)| heads_meet(at, span.0, start, end))
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -1964,9 +1987,10 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// sets the most). 2^18 ran out in the title's bigger places (session
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
-/// Default dynamic slots on a 1,000,000-capped host (NVIDIA): 393,216 (trustno1 d7c2d8a7),
-/// leaving 606,783 title slots and preventing dropped draws during open-world streaming.
-const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+/// Default dynamic slots on a 1,000,000-capped host (NVIDIA): `DYNAMIC` (262,144),
+/// leaving 737,855 title slots so all ~720,000 bindless slots used by GTA VI fit
+/// without clipping to the null descriptor (which turns textures solid black).
+/// Can be overridden via `VICTORY_DYNAMIC_SLOTS` if needed.
 const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
 
 fn dynamic_slots(count: u32, null: u32) -> u32 {
@@ -1978,7 +2002,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     });
     if null < PORTABLE_VIEWS {
         let ceiling = PORTABLE_DYNAMIC_CAP.min(null.saturating_sub(DYNAMIC) & !1);
-        let want = requested.unwrap_or(PORTABLE_DYNAMIC_DEFAULT);
+        let want = requested.unwrap_or(DYNAMIC);
         return (want & !1).clamp(DYNAMIC, ceiling.max(DYNAMIC));
     }
     let most = requested.unwrap_or(DYNAMIC << 2);
@@ -3186,19 +3210,17 @@ impl HostHeap {
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
-    /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
-    /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
-        let _made = self.made.lock(index);
+    /// be let go by `crate::resource::slot_evict`: returns `None` if another
+    /// thread holds the slot's lock (`cf338eab`, avoiding submit/views deadlock).
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+        let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
-            return false;
+            return Some(false);
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index);
-        true
+        Some(true)
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -4112,7 +4134,12 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
-                None
+                // Waiting texture slot: show the neutral stand-in texture rather than
+                // a null view (solid black for a frame or more, `837b4881`).
+                (!self.sampler && crate::resource::hold_until_ready() && is_texture_view(&view))
+                    .then(|| neutral_for(&view, self.at(index)))
+                    .flatten()
+                    .map(Some)
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
@@ -4122,7 +4149,10 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            if later && kept.is_some() {
+                LATE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.twin_made(index, kept.is_some() && !later && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);

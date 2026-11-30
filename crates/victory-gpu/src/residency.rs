@@ -73,31 +73,16 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
     commit >= if bake { 256 * MIB } else { 1024 * MIB }
 }
 
-/// Physical-RAM admission guard for 16 GB systems with large pagefiles:
-/// without checking `ullAvailPhys`, a 32 GB pagefile keeps `ullAvailPageFile`
-/// high even while physical RAM is exhausted and thrashing the SSD.
-fn has_phys_reserve(phys: u64, bake: bool, growth: bool, tight: bool) -> bool {
-    if !tight {
-        return true;
-    }
-    let min_phys = match (growth, bake) {
-        (true, false) => 1536 * MIB,
-        (true, true) => 768 * MIB,
-        (false, false) => 512 * MIB,
-        (false, true) => 384 * MIB,
-    };
-    phys >= min_phys
-}
-
-/// Leave commit and physical RAM for game allocations and submissions already
-/// in flight while still letting bindless textures and one-shot material bakes upload.
+/// Leave commit headroom for game allocations and submissions already in flight
+/// while never starving bindless textures when Windows 11 Memory Compression keeps
+/// `ullAvailPhys` in the 200-600 MiB range with tens of GiB of free commit.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    let (phys, commit) = sample_memory(now);
-    has_upload_reserve(commit, bake) && has_phys_reserve(phys, bake, false, tight_host_ram())
+    let (_, commit) = sample_memory(now);
+    has_upload_reserve(commit, bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -108,8 +93,8 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    let (phys, commit) = sample_memory(now);
-    has_growth_reserve(commit, bake) && has_phys_reserve(phys, bake, true, tight_host_ram())
+    let (_, commit) = sample_memory(now);
+    has_growth_reserve(commit, bake)
 }
 
 /// True on <= 32 GiB RAM hosts.
@@ -141,15 +126,14 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
     if tight {
-        // On 16 GB Windows 11 systems running GTA VI, free physical RAM sits at
-        // 2.0-3.5 GiB in normal gameplay. Only enter pressure when physical RAM
-        // truly gets tight (<= 1.5 GiB) or OS commit drops <= 3 GiB, with clean
-        // hysteresis (exit >= 2.5 GiB phys and >= 4.5 GiB commit) to avoid 1 Hz
-        // cache-nuking oscillations.
+        // On 16 GB Windows 11 with Memory Compression ON, `ullAvailPhys` normally
+        // sits at 200-600 MiB during open-world play while Standby/Compressed RAM
+        // and the pagefile back 20+ GiB of free commit. Only enter soft pressure
+        // when commit drops <= 3 GiB or free physical pages are near-zero (<= 192 MiB).
         if was {
-            physical < 2560 * MIB || commit < 4608 * MIB
+            physical < 384 * MIB || commit < 4608 * MIB
         } else {
-            physical <= 1536 * MIB || commit <= 3 * GIB
+            physical <= 192 * MIB || commit <= 3 * GIB
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -197,16 +181,17 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB), physical RAM is
-/// critically low on a 16 GB system (< 768 MiB), or an allocation just failed with
-/// `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
+/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// Never triggered solely by low `ullAvailPhys` when Windows Memory Compression
+/// + pagefile still have gigabytes of commit available.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return true;
     }
-    let (phys, commit) = sample_memory(now);
-    commit < 1536 * MIB || (tight_host_ram() && phys < 768 * MIB)
+    let (_, commit) = sample_memory(now);
+    commit < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -247,16 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn tight_ram_gates_growth_and_prefetch_by_physical_memory() {
-        assert!(!has_phys_reserve(1024 * MIB, false, true, true));
-        assert!(has_phys_reserve(1536 * MIB, false, true, true));
-        assert!(has_phys_reserve(768 * MIB, true, true, true));
-        assert!(!has_phys_reserve(400 * MIB, false, false, true));
-        assert!(has_phys_reserve(400 * MIB, true, false, true));
-        assert!(has_phys_reserve(100 * MIB, false, true, false));
-    }
-
-    #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
         assert!(next_pressure(false, 12 * GIB, 4 * GIB));
         assert!(next_pressure(false, 3 * GIB, 16 * GIB));
@@ -264,12 +239,12 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
-        // Tight 16 GB hysteresis: normal 2.6 GiB free is NOT pressured; <= 1.5 GiB enters;
-        // stays pressured at 2.0 GiB; exits once >= 2.5 GiB phys and >= 4.5 GiB commit.
-        assert!(!next_pressure_for(false, 2600 * MIB, 20 * GIB, true));
-        assert!(next_pressure_for(false, 1400 * MIB, 20 * GIB, true));
-        assert!(next_pressure_for(true, 2000 * MIB, 20 * GIB, true));
-        assert!(!next_pressure_for(true, 2600 * MIB, 20 * GIB, true));
+        // Tight 16 GB with Windows Memory Compression: 419 MiB phys + 20 GiB commit is NOT pressured;
+        // <= 192 MiB phys enters; exits once >= 384 MiB phys and >= 4.5 GiB commit.
+        assert!(!next_pressure_for(false, 419 * MIB, 20 * GIB, true));
+        assert!(next_pressure_for(false, 180 * MIB, 20 * GIB, true));
+        assert!(next_pressure_for(true, 300 * MIB, 20 * GIB, true));
+        assert!(!next_pressure_for(true, 400 * MIB, 20 * GIB, true));
     }
 
     #[test]
