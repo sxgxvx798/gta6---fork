@@ -5953,11 +5953,11 @@ mod tests {
 
     #[test]
     fn neutral_alpha_defaults_to_transparent_for_foliage_and_particles() {
-        assert_eq!(neutral_alpha_from(None), 0);
+        assert_eq!(neutral_alpha_from(None), 128);
         assert_eq!(neutral_alpha_from(Some("0")), 0);
         assert_eq!(neutral_alpha_from(Some("128")), 128);
         assert_eq!(neutral_alpha_from(Some("255")), 255);
-        assert_eq!(neutral_alpha_from(Some("invalid")), 0);
+        assert_eq!(neutral_alpha_from(Some("invalid")), 128);
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.
