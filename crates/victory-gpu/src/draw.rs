@@ -844,6 +844,8 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Slots held back because the texture pool had no free piece and the card had
 /// no room for a new 64 MiB block (`crate::pool::gate`).
 pub(crate) static HEAP_TEXTURES_NO_PLACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Textures picked by index that changed after upload without notification (`uploaded again`).
+pub(crate) static HEAP_TEXTURES_CHANGED: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -3359,6 +3361,7 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
+                    HEAP_TEXTURES_CHANGED.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),

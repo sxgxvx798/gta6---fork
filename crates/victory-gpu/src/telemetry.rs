@@ -56,11 +56,12 @@ static CSV: OnceLock<Option<Mutex<CsvState>>> = OnceLock::new();
 
 const HEADER: &str = "elapsed_s,frames,rendered_fps,fg_mult,displayed_fps,avg_ms,median_ms,p95_ms,p99_ms,max_ms,\
 over_50ms,over_100ms,cpu_submit_ms,gpu_wait_ms,copy_ms,copy_mb,tex_ms,tex_mb,readback_ms,readback_mb,dropped_draws,\
-proc_private_mb,proc_ws_mb,proc_peak_ws_mb,sys_phys_avail_mb,sys_commit_used_mb,sys_commit_limit_mb,sys_commit_avail_mb,\
+proc_private_mb,proc_ws_mb,proc_peak_ws_mb,page_faults_s,sys_phys_avail_mb,sys_commit_used_mb,sys_commit_limit_mb,sys_commit_avail_mb,\
 dxgi_vram_used_mb,dxgi_vram_budget_mb,dxgi_shared_used_mb,dxgi_shared_budget_mb,\
 vic_tex_filled_mb,vic_tex_tiles_mb,vic_targets_mb,vic_tex_pool_blocks_mb,vic_tex_pool_free_mb,vic_stage_pool_blocks_mb,\
 vic_shadow_card_mb,vic_tex_staging_mb,vic_spare_scratch_mb,\
-oom_errors,reclaims,reclaim_retries_ok,sl_vram_warns,pressured\n";
+oom_errors,reclaims,reclaim_retries_ok,sl_vram_warns,pressured,\
+null_slot_clips,max_title_slot,neutral_standins,tex_evicted,tex_returned,tex_let_go_again,tex_reuploaded,tex_wait_no_room,tex_wait_no_place\n";
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -96,6 +97,7 @@ pub(crate) struct HostMemSnapshot {
     pub(crate) proc_private_mb: u64,
     pub(crate) proc_ws_mb: u64,
     pub(crate) proc_peak_ws_mb: u64,
+    pub(crate) page_fault_count: u64,
     pub(crate) sys_phys_avail_mb: u64,
     pub(crate) sys_commit_used_mb: u64,
     pub(crate) sys_commit_limit_mb: u64,
@@ -117,6 +119,7 @@ pub(crate) fn snapshot_host_memory() -> HostMemSnapshot {
             out.proc_private_mb = pmc.PrivateUsage as u64 / MIB;
             out.proc_ws_mb = pmc.WorkingSetSize as u64 / MIB;
             out.proc_peak_ws_mb = pmc.PeakWorkingSetSize as u64 / MIB;
+            out.page_fault_count = u64::from(pmc.PageFaultCount);
         }
         let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
         ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -140,6 +143,9 @@ pub(crate) fn record(w: FrameWindow) {
     };
 
     let mem = snapshot_host_memory();
+    static PREV_FAULTS: AtomicU64 = AtomicU64::new(0);
+    let prev_faults = PREV_FAULTS.swap(mem.page_fault_count, Ordering::Relaxed);
+    let page_faults_s = if prev_faults == 0 { 0 } else { mem.page_fault_count.saturating_sub(prev_faults) };
     let [vram_budget_mb, vram_used_mb, shared_budget_mb, shared_used_mb] =
         crate::host::host().and_then(|h| h.video_memory()).map_or([0; 4], |m| m.map(|b| b / MIB));
 
@@ -158,12 +164,61 @@ pub(crate) fn record(w: FrameWindow) {
     let sl_warns = SL_VRAM_WARNS.load(Ordering::Relaxed);
     let pressured = u8::from(crate::residency::pressured());
 
+    let null_slot_clips = crate::descriptor::host::NULL_SLOT_CLIPS.load(Ordering::Relaxed);
+    let max_title_slot = crate::descriptor::host::MAX_TITLE_SLOT.load(Ordering::Relaxed);
+    let neutral_standins = crate::descriptor::host::LATE[3].load(Ordering::Relaxed);
+    let tex_evicted = crate::resource::KINDS[2].load(Ordering::Relaxed);
+    let tex_returned = crate::resource::KINDS[4].load(Ordering::Relaxed);
+    let tex_let_go_again = crate::resource::LET_GO_AGAIN[0].load(Ordering::Relaxed);
+    let tex_reuploaded = crate::draw::HEAP_TEXTURES_CHANGED.load(Ordering::Relaxed);
+    let tex_wait_no_room = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
+    let tex_wait_no_place = crate::draw::HEAP_TEXTURES_NO_PLACE[0].load(Ordering::Relaxed);
+
+    if w.over_100ms > 0 {
+        static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
+        let n = STALL_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 10 || n.is_multiple_of(15) {
+            let cause = if page_faults_s >= 10_000 {
+                "paging/page_faults"
+            } else if w.gpu_wait_ms >= 20.0 {
+                "gpu_fence_wait"
+            } else if w.tex_ms >= 15.0 {
+                "texture_upload"
+            } else if w.cpu_submit_ms >= 25.0 {
+                "cpu_submit"
+            } else if w.copy_ms >= 15.0 {
+                "buffer_copy"
+            } else if w.readback_ms >= 15.0 {
+                "gpu_readback"
+            } else {
+                "title_or_streamline"
+            };
+            tracing::warn!(
+                stall_window = n,
+                cause,
+                max_ms = w.max_ms,
+                over_50ms = w.over_50ms,
+                over_100ms = w.over_100ms,
+                cpu_submit_ms = w.cpu_submit_ms,
+                gpu_wait_ms = w.gpu_wait_ms,
+                copy_ms = w.copy_ms,
+                tex_ms = w.tex_ms,
+                readback_ms = w.readback_ms,
+                page_faults_s,
+                phys_avail_mb = mem.sys_phys_avail_mb,
+                vram_used_mb,
+                reclaims,
+                "frame stall (>100ms) breakdown"
+            );
+        }
+    }
+
     let mut state = csv_mutex.lock().unwrap_or_else(|e| e.into_inner());
     let elapsed = state.started.elapsed().as_secs_f64();
     let _ = writeln!(
         state.writer,
         "{elapsed:.2},{},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -187,6 +242,7 @@ pub(crate) fn record(w: FrameWindow) {
         mem.proc_private_mb,
         mem.proc_ws_mb,
         mem.proc_peak_ws_mb,
+        page_faults_s,
         mem.sys_phys_avail_mb,
         mem.sys_commit_used_mb,
         mem.sys_commit_limit_mb,
@@ -209,6 +265,15 @@ pub(crate) fn record(w: FrameWindow) {
         retries_ok,
         sl_warns,
         pressured,
+        null_slot_clips,
+        max_title_slot,
+        neutral_standins,
+        tex_evicted,
+        tex_returned,
+        tex_let_go_again,
+        tex_reuploaded,
+        tex_wait_no_room,
+        tex_wait_no_place,
     );
     let _ = state.writer.flush();
 }

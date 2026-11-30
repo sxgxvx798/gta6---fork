@@ -400,7 +400,11 @@ fn begun_before(view: &View) -> Option<u64> {
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
-static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub(crate) static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Title view slots clipped past the host heap cap (`index >= self.count`) -> null slot.
+pub(crate) static NULL_SLOT_CLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest title view slot index mirrored into a non-sampler view heap.
+pub(crate) static MAX_TITLE_SLOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// What a texture slot showed before its last write: its record (0: null or
 /// the neutral texture), when (ms), and the submissions begun and finished.
@@ -3994,7 +3998,11 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if !self.sampler {
+            MAX_TITLE_SLOT.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+        }
         if index >= self.count {
+            NULL_SLOT_CLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
