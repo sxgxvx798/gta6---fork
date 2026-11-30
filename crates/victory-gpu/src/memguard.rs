@@ -97,14 +97,45 @@ pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> F
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
 /// let it through: nothing is known to be wrong.
 pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Verdict {
+    decide_with(size, figures, floors, crate::residency::low_ram_mode())
+}
+
+/// Free physical memory under which a compile is still throttled with
+/// `VICTORY_LOW_RAM_MODE=1`, whatever the commit: the PC's memory really
+/// running out (the same figure `crate::residency` enters pressure at).
+const LOW_RAM_PHYSICAL_MB: u64 = 192;
+
+/// [`decide`] with the low-memory mode a parameter, so a test can replay it.
+///
+/// `VICTORY_LOW_RAM_MODE=1` (RTX 5060 low-memory fork, B.5): on a 16 GB
+/// laptop with Windows' memory compression the free physical memory sits at
+/// 200 MB to 1.3 GB through the whole open world while 12 to 35 GB can still
+/// be committed (V5B runs 20261201-011546 and -012806: `free_physical_mb=1249`
+/// with `free_commit_mb=34983`). The soft floor of 1 GiB then throttled
+/// every compile to one at a time and put off those of the title's own
+/// threads after a second (`compilemem::begin`), for memory Windows gives
+/// back by compressing and trimming. There free physical memory throttles
+/// only when it is really gone ([`LOW_RAM_PHYSICAL_MB`]) or when the commit
+/// is near its floor too (under twice the floor); the commit floor itself
+/// is unchanged and still refuses.
+fn decide_with(size: u64, figures: Option<Figures>, floors: Floors, low_ram: bool) -> Verdict {
     let Some(f) = figures else {
         return Verdict::Allow;
     };
-    if floors.commit > 0 && f.free_commit.saturating_sub(size) < floors.commit {
+    let free_commit = f.free_commit.saturating_sub(size);
+    if floors.commit > 0 && free_commit < floors.commit {
         return Verdict::Commit;
     }
-    if floors.physical > 0 && f.free_physical.saturating_sub(size) < floors.physical {
-        return Verdict::Throttle;
+    let free_physical = f.free_physical.saturating_sub(size);
+    if floors.physical > 0 && free_physical < floors.physical {
+        if !low_ram {
+            return Verdict::Throttle;
+        }
+        let gone = free_physical < (LOW_RAM_PHYSICAL_MB << 20).min(floors.physical);
+        let commit_near = floors.commit > 0 && free_commit < floors.commit.saturating_mul(2);
+        if gone || commit_near {
+            return Verdict::Throttle;
+        }
     }
     Verdict::Allow
 }
@@ -128,6 +159,13 @@ pub(crate) fn floors() -> Floors {
             commit_mb = floors.commit >> 20,
             "memory guard: a driver compile starts one at a time while free physical memory is under the first floor, and is put off while it would leave commit under the second (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB; 0 turns a check off)"
         );
+        if crate::residency::low_ram_mode() {
+            tracing::info!(
+                physical_mb = LOW_RAM_PHYSICAL_MB.min(floors.physical >> 20),
+                commit_near_mb = floors.commit.saturating_mul(2) >> 20,
+                "memory guard (VICTORY_LOW_RAM_MODE=1): under the first floor compiles are held to one at a time only while free physical memory is under this much or commit is under twice its floor"
+            );
+        }
         floors
     })
 }
@@ -180,7 +218,11 @@ pub(crate) fn refusal() -> windows::core::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, Floors, Verdict, decide, floors_of};
+    use super::{Figures, Floors, Verdict, decide_with, floors_of};
+
+    fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Verdict {
+        decide_with(size, figures, floors, false)
+    }
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -236,6 +278,31 @@ mod tests {
         let commit_only = floors_of(Some("0"), None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
+    }
+
+    #[test]
+    fn low_ram_mode_does_not_throttle_for_compressed_memory_while_commit_is_left() {
+        let low = |size, free_physical, free_commit| decide_with(size, figures(free_physical, free_commit), floors(), true);
+        // The V5B log: 1,249 MB free, 34,983 MB of commit left.
+        assert_eq!(decide(0, figures(1249 * MB, 34_983 * MB), floors()), Verdict::Allow);
+        assert_eq!(decide(64 * MB, figures(1000 * MB, 34_983 * MB), floors()), Verdict::Throttle, "the base throttles");
+        assert_eq!(low(64 * MB, 1000 * MB, 34_983 * MB), Verdict::Allow);
+        assert_eq!(low(0, 300 * MB, 12 * GB), Verdict::Allow, "200-600 MB free with commit left");
+        // Really out of memory: throttled as before, not refused.
+        assert_eq!(low(0, 191 * MB, 30 * GB), Verdict::Throttle);
+        assert_eq!(low(64 * MB, 250 * MB, 30 * GB), Verdict::Throttle);
+        // Commit near its floor (under twice it) with little free: throttled.
+        assert_eq!(low(0, 900 * MB, 8 * GB - 1), Verdict::Throttle);
+        assert_eq!(low(0, 900 * MB, 8 * GB), Verdict::Allow);
+        // The commit floor still refuses, and over the soft floor nothing changes.
+        assert_eq!(low(0, 20 * GB, 4 * GB - 1), Verdict::Commit);
+        assert_eq!(low(0, 2 * GB, 40 * GB), Verdict::Allow);
+        // Floors set to 0 stay off.
+        assert_eq!(decide_with(0, figures(0, 40 * GB), floors_of(Some("0"), None), true), Verdict::Allow);
+        // A soft floor set under 192 MB is that floor.
+        let small = floors_of(Some("100"), None);
+        assert_eq!(decide_with(0, figures(150 * MB, 40 * GB), small, true), Verdict::Allow);
+        assert_eq!(decide_with(0, figures(99 * MB, 40 * GB), small, true), Verdict::Throttle);
     }
 
     #[test]
