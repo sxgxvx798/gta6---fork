@@ -309,9 +309,12 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
 /// storage trimmed every sweep, a 1 Hz create/trim stutter (V1/V2 runs on an
 /// RTX 5060 Laptop, 8 GB, 16 GB RAM). With it, pressure comes from what can
 /// still be committed (at most 3 GiB), from the PC's memory really running
-/// out (at most 192 MiB) or from the card spilling into shared memory (4 GiB
-/// of it used), and clears with room: 4.5 GiB of commit, 384 MiB free and
-/// under 3.5 GiB shared.
+/// out (at most 192 MiB) or from the card's use of shared memory nearing its
+/// budget (85 %), and clears with room: 4.5 GiB of commit, 384 MiB free and
+/// under 75 % of the shared budget. (The fork's first rule, in at 4 GiB of
+/// shared use and out under 3.5, held pressure from the first minute to the
+/// end of every V5 run: that laptop uses 3.9-5.1 GB of its 7.0 GB shared
+/// budget in steady play, runs diag_v5_20261201-003151, wcbar 002618.)
 pub(crate) fn low_ram_mode() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOW_RAM_MODE").is_some_and(|v| v == "1"))
@@ -325,13 +328,16 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
-/// [`next_pressure`] for [`low_ram_mode`]; `shared_gpu` is the PC memory the
-/// card uses now (DXGI's non-local group).
-fn next_pressure_low_ram(was: bool, physical: u64, commit: u64, shared_gpu: u64) -> bool {
+/// [`next_pressure`] for [`low_ram_mode`]; `shared` is the PC memory the
+/// card uses now and its budget (DXGI's non-local group; a budget of 0, not
+/// known: shared memory is not looked at).
+fn next_pressure_low_ram(was: bool, physical: u64, commit: u64, shared: [u64; 2]) -> bool {
+    let [used, budget] = shared;
+    let shared_at = |percent: u64| budget != 0 && used >= budget / 100 * percent;
     if was {
-        physical < 384 * MIB || commit < 4608 * MIB || shared_gpu >= 3584 * MIB
+        physical < 384 * MIB || commit < 4608 * MIB || shared_at(75)
     } else {
-        physical <= 192 * MIB || commit <= 3 * GIB || shared_gpu >= 4 * GIB
+        physical <= 192 * MIB || commit <= 3 * GIB || shared_at(85)
     }
 }
 
@@ -342,13 +348,14 @@ pub(crate) fn refresh() {
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let low_ram = low_ram_mode();
-    let shared_gpu = if low_ram {
-        crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[3])
+    let shared = if low_ram {
+        crate::host::host().and_then(|h| h.video_memory()).map_or([0, 0], |m| [m[3], m[2]])
     } else {
-        0
+        [0, 0]
     };
+    let shared_gpu = shared[0];
     let pressure = if low_ram {
-        next_pressure_low_ram(was, physical, commit, shared_gpu)
+        next_pressure_low_ram(was, physical, commit, shared)
     } else {
         next_pressure(was, physical, commit)
     };
@@ -935,18 +942,23 @@ mod tests {
         // 419 MiB free with 20 GiB to commit: the upstream rule holds pressure,
         // the low-RAM one does not.
         assert!(next_pressure(false, 419 * MIB, 20 * GIB));
-        assert!(!next_pressure_low_ram(false, 419 * MIB, 20 * GIB, 0));
-        assert!(next_pressure_low_ram(false, 180 * MIB, 20 * GIB, 0));
-        assert!(next_pressure_low_ram(true, 300 * MIB, 20 * GIB, 0));
-        assert!(!next_pressure_low_ram(true, 400 * MIB, 20 * GIB, 0));
-        assert!(next_pressure_low_ram(false, 2 * GIB, 3 * GIB, 0));
-        assert!(next_pressure_low_ram(true, 2 * GIB, 4 * GIB, 0));
-        assert!(!next_pressure_low_ram(true, 2 * GIB, 5 * GIB, 0));
-        // The card spilling into shared memory: in at 4 GiB, out under 3.5.
-        assert!(!next_pressure_low_ram(false, 600 * MIB, 15 * GIB, 3900 * MIB));
-        assert!(next_pressure_low_ram(false, 600 * MIB, 15 * GIB, 4200 * MIB));
-        assert!(next_pressure_low_ram(true, 600 * MIB, 15 * GIB, 3700 * MIB));
-        assert!(!next_pressure_low_ram(true, 600 * MIB, 15 * GIB, 3400 * MIB));
+        let none = [0, 0];
+        assert!(!next_pressure_low_ram(false, 419 * MIB, 20 * GIB, none));
+        assert!(next_pressure_low_ram(false, 180 * MIB, 20 * GIB, none));
+        assert!(next_pressure_low_ram(true, 300 * MIB, 20 * GIB, none));
+        assert!(!next_pressure_low_ram(true, 400 * MIB, 20 * GIB, none));
+        assert!(next_pressure_low_ram(false, 2 * GIB, 3 * GIB, none));
+        assert!(next_pressure_low_ram(true, 2 * GIB, 4 * GIB, none));
+        assert!(!next_pressure_low_ram(true, 2 * GIB, 5 * GIB, none));
+        // Shared memory against its budget (7168 MiB on the 16 GB laptop):
+        // steady play at 3.9-5.1 GB is no pressure; in at 85 %, out under 75 %.
+        let budget = 7168 * MIB;
+        assert!(!next_pressure_low_ram(false, 600 * MIB, 15 * GIB, [5100 * MIB, budget]));
+        assert!(next_pressure_low_ram(false, 600 * MIB, 15 * GIB, [6200 * MIB, budget]));
+        assert!(next_pressure_low_ram(true, 600 * MIB, 15 * GIB, [5500 * MIB, budget]));
+        assert!(!next_pressure_low_ram(true, 600 * MIB, 15 * GIB, [5300 * MIB, budget]));
+        // No budget known: shared use alone never presses.
+        assert!(!next_pressure_low_ram(false, 600 * MIB, 15 * GIB, [7000 * MIB, 0]));
     }
 
     #[test]
