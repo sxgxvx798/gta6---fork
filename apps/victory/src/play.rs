@@ -993,6 +993,9 @@ fn restart_args(o: &Play, exe: &Path) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if o.no_menu_override {
+        args.push("--no-menu-override".to_owned());
+    }
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
@@ -1073,6 +1076,63 @@ mod tests {
             restart_args(&plain, exe),
             r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
+    }
+
+    #[test]
+    fn no_menu_override_beats_saved_f1_fg3x_and_survives_restart() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        let exe = Path::new(r"G:\gta\GTA6\game_scarlett_master.exe");
+        let saved_f1 = parse_menu(
+            "VICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_DLSS=performance\nVICTORY_MENU_FG_TYPE=dlss\nVICTORY_MENU_FRAMEGEN=3\nVICTORY_MENU_FPS=30\n",
+        );
+        let dir = Path::new(r"C:\nvidia");
+        // Without --no-menu-override, saved F1 FG 3X overrides CLI FG 2X.
+        let cli_no_flag = Line::try_parse_from([
+            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--fps", "30",
+        ])
+        .unwrap()
+        .play;
+        let (s_overridden, _) = settings(&cli_no_flag, &saved_f1, Some(dir));
+        assert_eq!(s_overridden.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("3"));
+
+        // With --no-menu-override, launcher's FG 2X wins on initial start AND survives warm-up restart.
+        let cli = Line::try_parse_from([
+            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--fps", "30", "--no-menu-override",
+        ])
+        .unwrap()
+        .play;
+        assert!(cli.no_menu_override);
+        let menu_initial = if cli.no_menu_override { Vec::new() } else { saved_f1.clone() };
+        let (s_initial, _) = settings(&cli, &menu_initial, Some(dir));
+        assert_eq!(s_initial.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+
+        let args = restart_args(&cli, exe);
+        assert!(args.contains("--no-menu-override"), "restart_args lost --no-menu-override: {args}");
+        let mut words: Vec<String> = Vec::new();
+        let (mut word, mut open, mut chars) = (String::new(), false, args.chars().peekable());
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' if open && chars.peek() == Some(&'\'') => {
+                    word.push('\'');
+                    chars.next();
+                }
+                '\'' => open = !open,
+                ' ' if !open => words.push(std::mem::take(&mut word)),
+                _ => word.push(c),
+            }
+        }
+        words.push(word);
+        let restarted = Line::try_parse_from(std::iter::once("x".to_owned()).chain(words.into_iter().skip(2))).unwrap().play;
+        assert!(restarted.no_menu_override);
+        let menu_restarted = if restarted.no_menu_override { Vec::new() } else { saved_f1 };
+        let (s_restarted, _) = settings(&restarted, &menu_restarted, Some(dir));
+        assert_eq!(s_restarted.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+        assert_eq!(s_restarted.get("VICTORY_MENU_FRAMEGEN").map(String::as_str), Some("2"));
     }
 
     #[test]
