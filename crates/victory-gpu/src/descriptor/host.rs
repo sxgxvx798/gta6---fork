@@ -441,6 +441,13 @@ fn begun_before(view: &View) -> Option<u64> {
 /// more when their time came.
 static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start: title view slots past the host heap (`index >= count`),
+/// read as the null view (`crate::telemetry`, as in the RTX 5060 fork's V3:
+/// black textures when the title's ~720,000 slots do not fit).
+pub(crate) static NULL_SLOT_CLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The highest title view slot mirrored into a view (not sampler) heap.
+pub(crate) static MAX_TITLE_SLOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// What a texture slot showed before its last write: its record (0: null or
 /// the neutral texture), when (ms), and the submissions begun and finished.
 #[cfg(feature = "diagnostics")]
@@ -5979,7 +5986,11 @@ impl HostHeap {
         tabled_read: bool,
         batch: Option<&mut QueueBatch>,
     ) -> Option<(View, bool)> {
+        if !self.sampler {
+            MAX_TITLE_SLOT.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+        }
         if index >= self.count {
+            NULL_SLOT_CLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

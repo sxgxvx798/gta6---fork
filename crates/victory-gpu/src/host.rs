@@ -15907,25 +15907,29 @@ pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::at
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
-fn frame_times_line(intervals: &mut Vec<f32>) {
+/// Returns those figures (median, p95, p99, longest, over 50, over 100) for
+/// the telemetry CSV; zeros without frames.
+fn frame_times_line(intervals: &mut Vec<f32>) -> (f32, f32, f32, f32, usize, usize) {
     if intervals.is_empty() {
-        return;
+        return (0.0, 0.0, 0.0, 0.0, 0, 0);
     }
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    let figures = (at(0.5), at(0.95), at(0.99), intervals[intervals.len() - 1], over(50.0), over(100.0));
     tracing::info!(
         target: "victory_gpu::frame_times",
         "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
         intervals.len(),
-        at(0.5),
-        at(0.95),
-        at(0.99),
-        intervals[intervals.len() - 1],
-        over(50.0),
-        over(100.0)
+        figures.0,
+        figures.1,
+        figures.2,
+        figures.3,
+        figures.4,
+        figures.5
     );
     intervals.clear();
+    figures
 }
 
 struct Meter {
@@ -16117,7 +16121,7 @@ impl Meter {
         }
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
-        frame_times_line(&mut self.intervals);
+        let (median_ms, p95_ms, p99_ms, max_ms, over_50ms, over_100ms) = frame_times_line(&mut self.intervals);
         {
             // The placement ledger, every 5 seconds (see docs/memory-separation.md).
             static LAST_PLACEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -16145,6 +16149,7 @@ impl Meter {
             }
         }
         let drawn = crate::draw::drawn();
+        let frame_count = self.frames;
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
@@ -16163,6 +16168,26 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        crate::telemetry::record(crate::telemetry::FrameWindow {
+            frames: frame_count,
+            rendered_fps: fps,
+            avg_ms: ms,
+            median_ms,
+            p95_ms,
+            p99_ms,
+            max_ms,
+            over_50ms,
+            over_100ms,
+            cpu_submit_ms: cpu,
+            gpu_wait_ms: gpu,
+            copy_ms,
+            copy_mb,
+            tex_ms: texture_ms,
+            tex_mb: texture_mb,
+            readback_ms: back_ms,
+            readback_mb: back_mb,
+            dropped_draws: dropped,
+        });
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);

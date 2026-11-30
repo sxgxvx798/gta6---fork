@@ -1,0 +1,301 @@
+//! Per-second memory, VRAM and frame-pacing CSV (`VICTORY_TELEMETRY_CSV=<path>`),
+//! for comparing builds on a 16 GB RAM / 8 GB VRAM laptop.
+//!
+//! Brought over from the RTX 5060 low-memory fork (05078ecd, f2f3c788, V5.5)
+//! with the same header and column order, so its runs of V2-V5 and this base
+//! read with the same tools (`rtx5060/tools/analyze_telemetry.ps1`). One row a
+//! second, from the frame meter (`host.rs`, `Meter::frame`); nothing is done
+//! per frame, and nothing at all without the switch.
+//!
+//! Columns this base has no counter for are left empty, never 0: the pool's
+//! drain and compaction (not in this base), the fork's reclaim/retry and
+//! Streamline out-of-VRAM counters, `tex_let_go_again`, `tex_reuploaded` and
+//! `tex_wait_no_place`. `neutral_standins` counts here what this base counts
+//! (slots given the gray stand-in, `NEUTRAL_KINDS`), not the fork's per-draw
+//! figure: compare it between runs of this base only. Three columns are
+//! added at the end: `b_gone_neutral`, `b_low_ram_mode`, `b_xmem_title`.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+const MIB: u64 = 1 << 20;
+
+/// Allocations refused with `E_OUTOFMEMORY` (`crate::residency::allocation_error`).
+pub(crate) static OOM_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// One meter window (about a second) of presents.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrameWindow {
+    pub(crate) frames: u32,
+    pub(crate) rendered_fps: f64,
+    pub(crate) avg_ms: f64,
+    pub(crate) median_ms: f32,
+    pub(crate) p95_ms: f32,
+    pub(crate) p99_ms: f32,
+    pub(crate) max_ms: f32,
+    pub(crate) over_50ms: usize,
+    pub(crate) over_100ms: usize,
+    pub(crate) cpu_submit_ms: f64,
+    pub(crate) gpu_wait_ms: f64,
+    pub(crate) copy_ms: f64,
+    pub(crate) copy_mb: f64,
+    pub(crate) tex_ms: f64,
+    pub(crate) tex_mb: f64,
+    pub(crate) readback_ms: f64,
+    pub(crate) readback_mb: f64,
+    pub(crate) dropped_draws: f64,
+}
+
+struct CsvState {
+    started: Instant,
+    writer: BufWriter<File>,
+}
+
+static CSV: OnceLock<Option<Mutex<CsvState>>> = OnceLock::new();
+
+const HEADER: &str = "elapsed_s,frames,rendered_fps,fg_mult,displayed_fps,avg_ms,median_ms,p95_ms,p99_ms,max_ms,\
+over_50ms,over_100ms,cpu_submit_ms,gpu_wait_ms,copy_ms,copy_mb,tex_ms,tex_mb,readback_ms,readback_mb,dropped_draws,\
+proc_private_mb,proc_ws_mb,proc_peak_ws_mb,page_faults_s,sys_phys_avail_mb,sys_commit_used_mb,sys_commit_limit_mb,sys_commit_avail_mb,\
+dxgi_vram_used_mb,dxgi_vram_budget_mb,dxgi_shared_used_mb,dxgi_shared_budget_mb,\
+vic_tex_filled_mb,vic_tex_tiles_mb,vic_targets_mb,vic_tex_pool_blocks_mb,vic_tex_pool_free_mb,vic_stage_pool_blocks_mb,\
+vic_shadow_card_mb,vic_tex_staging_mb,vic_spare_scratch_mb,\
+oom_errors,reclaims,reclaim_retries_ok,sl_vram_warns,pressured,\
+null_slot_clips,max_title_slot,neutral_standins,tex_evicted,tex_returned,tex_let_go_again,tex_reuploaded,tex_wait_no_room,tex_wait_no_place,\
+pool_drain_chosen,pool_drain_emptied,pool_drain_given_up,pool_moved,pool_moved_mb,pool_live_tracked,pool_move_slots,pool_moves_broken,\
+b_gone_neutral,b_low_ram_mode,b_xmem_title\n";
+
+/// Columns of [`HEADER`].
+#[cfg(test)]
+const COLUMNS: usize = 67;
+
+fn csv() -> Option<&'static Mutex<CsvState>> {
+    CSV.get_or_init(|| {
+        let path = std::env::var("VICTORY_TELEMETRY_CSV").ok()?;
+        let path = path.trim();
+        if path.is_empty() || path == "0" {
+            return None;
+        }
+        if let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = match OpenOptions::new().create(true).write(true).truncate(true).open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(path, error = %e, "telemetry: could not open VICTORY_TELEMETRY_CSV");
+                return None;
+            }
+        };
+        let mut writer = BufWriter::new(file);
+        let _ = writer.write_all(HEADER.as_bytes());
+        let _ = writer.flush();
+        tracing::info!(path, "telemetry: writing per-second CSV (VICTORY_TELEMETRY_CSV)");
+        Some(Mutex::new(CsvState { started: Instant::now(), writer }))
+    })
+    .as_ref()
+}
+
+/// Process and system memory, in MiB (faults: a count since the start).
+#[derive(Clone, Copy, Default)]
+struct HostMemSnapshot {
+    proc_private_mb: u64,
+    proc_ws_mb: u64,
+    proc_peak_ws_mb: u64,
+    page_fault_count: u64,
+    sys_phys_avail_mb: u64,
+    sys_commit_used_mb: u64,
+    sys_commit_limit_mb: u64,
+    sys_commit_avail_mb: u64,
+}
+
+fn snapshot_host_memory() -> HostMemSnapshot {
+    let mut out = HostMemSnapshot::default();
+    // SAFETY: zeroed Win32 output structures with their sizes set.
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut pmc).cast(), pmc.cb) != 0 {
+            out.proc_private_mb = pmc.PrivateUsage as u64 / MIB;
+            out.proc_ws_mb = pmc.WorkingSetSize as u64 / MIB;
+            out.proc_peak_ws_mb = pmc.PeakWorkingSetSize as u64 / MIB;
+            out.page_fault_count = u64::from(pmc.PageFaultCount);
+        }
+        let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
+        ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 {
+            out.sys_phys_avail_mb = ms.ullAvailPhys / MIB;
+            out.sys_commit_limit_mb = ms.ullTotalPageFile / MIB;
+            out.sys_commit_avail_mb = ms.ullAvailPageFile / MIB;
+            out.sys_commit_used_mb = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile) / MIB;
+        }
+    }
+    out
+}
+
+/// One row, from the frame meter once a second.
+pub(crate) fn record(w: FrameWindow) {
+    let Some(csv_mutex) = csv() else {
+        return;
+    };
+    let fg_mult = crate::streamline::shown_per_frame().max(1);
+    let displayed_fps = w.rendered_fps * f64::from(fg_mult);
+
+    let mem = snapshot_host_memory();
+    static PREV_FAULTS: AtomicU64 = AtomicU64::new(0);
+    let prev_faults = PREV_FAULTS.swap(mem.page_fault_count, Ordering::Relaxed);
+    let page_faults_s = if prev_faults == 0 { 0 } else { mem.page_fault_count.saturating_sub(prev_faults) };
+    let [vram_budget_mb, vram_used_mb, shared_budget_mb, shared_used_mb] =
+        crate::host::host().and_then(|h| h.video_memory()).map_or([0; 4], |m| m.map(|b| b / MIB));
+
+    let tex_filled = crate::resource::KINDS[1].load(Ordering::Relaxed);
+    let tex_tiles = crate::tiles::given_total();
+    let targets = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed).saturating_sub(tex_filled);
+    let [tex_pool_blocks_mb, stage_pool_blocks_mb] = crate::pool::memory();
+    let tex_pool_free_mb = crate::pool::texture_room() / MIB;
+    let shadow_card_mb = crate::shadow::live_span_bytes() / MIB;
+    let tex_staging_mb = crate::texture::live_staging_bytes() / MIB;
+    let spare_scratch_mb = crate::host::ALIVE[4].load(Ordering::Relaxed) / MIB;
+
+    let oom = OOM_ERRORS.load(Ordering::Relaxed);
+    let pressured = u8::from(crate::residency::pressured());
+
+    let null_slot_clips = crate::descriptor::host::NULL_SLOT_CLIPS.load(Ordering::Relaxed);
+    let max_title_slot = crate::descriptor::host::MAX_TITLE_SLOT.load(Ordering::Relaxed);
+    let neutral_slots: u64 = crate::descriptor::host::NEUTRAL_KINDS.iter().map(|n| n.load(Ordering::Relaxed)).sum();
+    let gone_neutral = crate::descriptor::host::GONE_NEUTRAL[0].load(Ordering::Relaxed);
+    let tex_evicted = crate::resource::KINDS[2].load(Ordering::Relaxed);
+    let tex_returned = crate::resource::KINDS[4].load(Ordering::Relaxed);
+    let tex_wait_no_room = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
+    let low_ram = u8::from(crate::residency::low_ram_mode());
+    let xmem_title = u8::from(std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
+
+    if w.over_100ms > 0 {
+        static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
+        let n = STALL_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 10 || n.is_multiple_of(15) {
+            // `page_faults_s` counts soft faults (write watch, guards) with the
+            // hard ones: measured stages are looked at first.
+            let cause = if w.gpu_wait_ms >= 20.0 {
+                "gpu_fence_wait"
+            } else if w.copy_ms >= 20.0 {
+                "buffer_copy"
+            } else if w.cpu_submit_ms >= 30.0 {
+                "cpu_submit"
+            } else if w.tex_ms >= 15.0 {
+                "texture_upload"
+            } else if w.readback_ms >= 15.0 {
+                "gpu_readback"
+            } else if page_faults_s >= 100_000 {
+                "page_fault_storm_soft_or_hard"
+            } else {
+                "title_or_streamline"
+            };
+            tracing::warn!(
+                stall_window = n,
+                cause,
+                max_ms = w.max_ms,
+                over_50ms = w.over_50ms,
+                over_100ms = w.over_100ms,
+                cpu_submit_ms = w.cpu_submit_ms,
+                gpu_wait_ms = w.gpu_wait_ms,
+                copy_ms = w.copy_ms,
+                tex_ms = w.tex_ms,
+                readback_ms = w.readback_ms,
+                page_faults_s,
+                phys_avail_mb = mem.sys_phys_avail_mb,
+                vram_used_mb,
+                "frame stall (>100ms) breakdown"
+            );
+        }
+    }
+
+    let mut state = csv_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed = state.started.elapsed().as_secs_f64();
+    // Empty fields: no such counter in this base (see the module's note).
+    let _ = writeln!(
+        state.writer,
+        "{elapsed:.2},{},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {},,,,{},{},{},{},{},{},,,{},,\
+         ,,,,,,,,\
+         {},{},{}",
+        w.frames,
+        w.rendered_fps,
+        fg_mult,
+        displayed_fps,
+        w.avg_ms,
+        w.median_ms,
+        w.p95_ms,
+        w.p99_ms,
+        w.max_ms,
+        w.over_50ms,
+        w.over_100ms,
+        w.cpu_submit_ms,
+        w.gpu_wait_ms,
+        w.copy_ms,
+        w.copy_mb,
+        w.tex_ms,
+        w.tex_mb,
+        w.readback_ms,
+        w.readback_mb,
+        w.dropped_draws,
+        mem.proc_private_mb,
+        mem.proc_ws_mb,
+        mem.proc_peak_ws_mb,
+        page_faults_s,
+        mem.sys_phys_avail_mb,
+        mem.sys_commit_used_mb,
+        mem.sys_commit_limit_mb,
+        mem.sys_commit_avail_mb,
+        vram_used_mb,
+        vram_budget_mb,
+        shared_used_mb,
+        shared_budget_mb,
+        tex_filled / MIB,
+        tex_tiles / MIB,
+        targets / MIB,
+        tex_pool_blocks_mb,
+        tex_pool_free_mb,
+        stage_pool_blocks_mb,
+        shadow_card_mb,
+        tex_staging_mb,
+        spare_scratch_mb,
+        oom,
+        pressured,
+        null_slot_clips,
+        max_title_slot,
+        neutral_slots,
+        tex_evicted,
+        tex_returned,
+        tex_wait_no_room,
+        gone_neutral,
+        low_ram,
+        xmem_title,
+    );
+    let _ = state.writer.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_keeps_the_forks_columns_in_their_order() {
+        let names: Vec<&str> = HEADER.trim_end().split(',').collect();
+        assert_eq!(names.len(), COLUMNS);
+        assert_eq!(names[0], "elapsed_s");
+        assert_eq!(names[21], "proc_private_mb");
+        assert_eq!(names[29], "dxgi_vram_used_mb");
+        assert_eq!(names[46], "pressured");
+        assert_eq!(names[63], "pool_moves_broken");
+        assert_eq!(names[64..], ["b_gone_neutral", "b_low_ram_mode", "b_xmem_title"]);
+    }
+}
