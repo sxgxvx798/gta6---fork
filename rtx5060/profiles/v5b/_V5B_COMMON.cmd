@@ -70,7 +70,8 @@ if not exist "%VICTORY_DATA_DIR%" (
 if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 
 rem --- Settings shared by every V5B profile. ---------------------------------
-rem Picture as in V5 (ambient stand-in), FG 2X DLSS at 30 fps, Series S, DLSS Performance.
+rem Picture as in V5 (ambient stand-in), Series S, DLSS Performance. Series S
+rem outputs 1920x1080; the scene is DLSS Performance's 960x540.
 set V5B_BASE=--series-s --dlss performance --no-menu-override ^
  --set VICTORY_WC_BAR=0 ^
  --set VICTORY_AMBIENT=0.8 ^
@@ -88,11 +89,47 @@ rem                        leaves 606,783; V3 saw black textures past that). Tel
 rem                        columns null_slot_clips / max_title_slot / dropped_draws decide.
 rem   COMING_AT_SUBMIT V2  the heap pass is waited for at submission (V2 setting; the
 rem                        base has it, off by default). FRONT/FLUSH_SIFT are on there.
+rem   LOW_RAM_MODE also  B.5  memguard: driver compiles are not held one at a time
+rem                        (nor the title's own put off) for "free" RAM under 1 GB
+rem                        while commit is left; only under 192 MB free or commit
+rem                        under 8 GB.
 set V5B_FIXES=--set VICTORY_LOW_RAM_MODE=1 ^
  --set VICTORY_XMEM_USED=title ^
  --set VICTORY_RESIDENCY_PRIORITY=1 ^
  --set VICTORY_DYNAMIC_SLOTS=262144 ^
  --set VICTORY_COMING_AT_SUBMIT=1
+
+rem B.5: limits for 16 GB RAM / 8 GB VRAM (runs 20261201-011546 / -012806:
+rem 22.4 GB private, 5.3-6.5 GB shared GPU, 7.2-7.55 GB VRAM over a 6.95 GB
+rem budget, 460-1300 hard page reads/s). None of these is in the shader
+rem cache key (cache-v5b stays valid; checked against shader_cache.rs KEYED).
+rem   CARD_ALL=0          upstream turned it on 2026-11-30 (c71899d9), measured
+rem                       on an RTX 5080 with 32 GB: every title buffer's copy
+rem                       gets a second side, in shared (PC) memory when the
+rem                       card has no room. Off = the code default of every
+rem                       earlier release. PERFORMANCE keeps it on for A/B.
+rem   TEXTURE_CATCHUP=0   no 3x texture upload per frame (staging 384 MB,
+rem                       copy_ms 44-49) while a backlog drains.
+rem   TEXTURE_STAGE_MB=96 texture uploads per frame (base: 128 on <24 GB RAM).
+rem   SPARE_BLOCKS=4      empty 64 MB texture blocks kept: 256 MB, not 4 GB.
+rem   TEXTURE_SOFT_MB=2560 idle (5 s) texture copies let go above 2.5 GB
+rem                       (base 3000; the runs held 2.7 GB, peaks 3.2-3.7).
+rem   CARD_BUFFERS_MB=1024 card copies of title buffers (base: 18 %% of the
+rem                       budget = 1252 MB), as V5.
+rem   Texture room: NOT set here. With frame generation the base keeps 80 %%
+rem   (a fifth for FG, 1.5-2 GB); V5B 88 %% filled the card (2026 Streamline
+rem   VRAM warnings). Profiles that set VICTORY_TEXTURE_ROOM_PERCENT say why.
+rem Not in this base (no effect, so not set): STAGE_POOL_MB, TEXTURE_LOOK_ONCE,
+rem STAGING_NO_ZERO, QUEUE_FRESH_FIRST, POOL_COMPACT. CARD_AWAKE is off by
+rem default here. --res: Series S always outputs 1920x1080 (scene 960x540 with
+rem DLSS Performance); "--res 1440" in the log is the option's default and is
+rem used only by the Series X profile. "--res 1080" does not exist.
+set V5B_LIMITS=--set VICTORY_CARD_ALL=0 ^
+ --set VICTORY_TEXTURE_CATCHUP=0 ^
+ --set VICTORY_TEXTURE_STAGE_MB=96 ^
+ --set VICTORY_SPARE_BLOCKS=4 ^
+ --set VICTORY_TEXTURE_SOFT_MB=2560 ^
+ --set VICTORY_CARD_BUFFERS_MB=1024
 
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"

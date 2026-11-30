@@ -44,7 +44,9 @@
 | 71add4c9, cf338eab (чёрные и мерцающие текстуры) | `heads_meet`, `try_lock` | Уже в базе |
 | SPARE 768 → 128 МБ на 16 ГБ (85abe427, d7dd1d55) | `send::kept()`: 128 МБ при RAM < 24 ГиБ, плюс `scaled_default` | Уже в базе |
 | Петля 1 Гц: откаты, тёплые резервы (d7dd1d55) | `keeps_under_pressure`, `trim_line` | Причину (вечное давление) снимает B.2, остальное уже в базе |
-| `CARD_WINDOW_UPLOAD_MB`, `STAGE_POOL_MB` (d7dd1d55) | Таких ключей нет, размеры по `small_host_ram` | Не переносили |
+| `CARD_WINDOW_UPLOAD_MB`, `STAGE_POOL_MB` (d7dd1d55) | Таких ключей нет, размеры по `small_host_ram` | Не переносили. Staging режут `TEXTURE_CATCHUP=0` и `TEXTURE_STAGE_MB=96` (B.5) |
+| memguard: мягкий порог 1 ГиБ free RAM для компиляций драйвера | Есть в базе. На 16 ГБ срабатывает всегда | **B.5**: под `LOW_RAM_MODE=1` тормозит только при free < 192 МиБ или commit < 8 ГиБ |
+| Лимиты памяти под 16/8 (V5: `CARD_BUFFERS_MB=1024`, `TEXTURE_STAGE_MB=96`, комната 88) | Бенч-набор 30.11 (`CARD_ALL=1`, `SOFT_MB=3000`, catch-up) для 32 ГБ | **B.5** `V5B_LIMITS`: см. [B5_RUNS_AND_LIMITS.md](B5_RUNS_AND_LIMITS.md) |
 | `HOLD_UNTIL_READY`, адаптивный `RETURNED_IDLE_MS` (a1321c66, 79d0973f, c717734a) | Другая система выселения: метки семплирования, `SLOT_EVICT_ASIDE`/`KEPT`, `GONE_NEUTRAL` | Не переносили, заменено базой |
 | `NEUTRAL_ALPHA=128` (c717734a) | Заглушка 0x80 во всех каналах, это и есть 128 | Не нужно |
 | Streamline: GC proxy, eWarnOutOfVRAM, освобождение VRAM DLSS-G, запас для 3X (6f7f613b, d7dd1d55) | Своя логика (`FRAMEGEN_ROOM_RESERVE`, `FRAMEGEN_REARM`) | Не переносили. Смотреть в заезде |
@@ -63,7 +65,7 @@ cd victory-src-v5b
 git fetch origin victory-5060-v5b
 git checkout -B victory-5060-v5b FETCH_HEAD
 $env:CARGO_TARGET_DIR = "G:\gta\VICTORY_5060_DEV\target-v5b"      # отдельный target: не смешивать с A
-cargo test -p victory-gpu --lib residency telemetry
+cargo test -p victory-gpu --lib residency telemetry memguard
 cargo test -p victory-hle --lib the_titles_own_use
 cargo test -p victory no_menu_override
 $env:RUSTFLAGS = "-C target-cpu=znver4"; $env:CARGO_PROFILE_RELEASE_LTO = "thin"; $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
@@ -102,9 +104,13 @@ cargo build --release --bin victory
 - Много `dropped_draws` при `DYNAMIC_SLOTS=262144`: убрать этот ключ (база берёт 393 216).
 - Много `null_slot_clips`: ключ оставить.
 
+Заезды 1 декабря и что из них следует: [B5_RUNS_AND_LIMITS.md](B5_RUNS_AND_LIMITS.md).
+
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
   `x86_64-pc-windows-msvc`. Предупреждения clippy есть только в строках базы, не в наших.
 - Проверен хеш транслятора `7ff85b12…`.
-- **Не проверено:** `cargo test` (тесты нужно запускать на Windows), сборка exe, любые заезды в игре.
-  Цифр FPS для V5B пока нет.
+- B.5: `cargo check --workspace --tests` под Windows-таргетом и хеш `7ff85b12…` проверены после изменений.
+  Тесты memguard прогнаны отдельной копией чистых функций на Linux: 6 из 6.
+- **Не проверено:** `cargo test` целиком (нужен Windows), сборка exe, заезды с B.5.
+- Заезды B.4 STABLE (1 декабря): 8,3–8,6 rendered fps против 10,9 у V4. Разбор в B5_RUNS_AND_LIMITS.md.

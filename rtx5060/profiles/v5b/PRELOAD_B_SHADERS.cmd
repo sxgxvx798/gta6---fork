@@ -10,8 +10,7 @@ rem A named cache gets no automatic preload, so the first V5B run without
 rem this stutters while shaders are made. cache-lowend is not touched.
 rem ============================================================================
 call "%~dp0_V5B_COMMON.cmd" || exit /b 2
-"%VICTORY_EXE%" play "%VICTORY_GAME_DIR%\game_scarlett_master.exe" %V5B_BASE% %V5B_FIXES% ^
+"%VICTORY_EXE%" play "%VICTORY_GAME_DIR%\game_scarlett_master.exe" %V5B_BASE% %V5B_FIXES% %V5B_LIMITS% ^
   --framegen 2 --fg-type dlss --fps 30 ^
-  --set VICTORY_TEXTURE_ROOM_PERCENT=88 ^
   --preload
 exit /b %errorlevel%

@@ -8,3 +8,7 @@ RTX 5060 fork's 16 GB RAM / 8 GB VRAM fixes. It is experimental and does not rep
   their own settings and a copy of the saves. The base's own `Play-*.cmd` share `%LOCALAPPDATA%\victory`.
 - Translator hash of this branch: `7ff85b12936e93f69f07941fe030b7a316b1232d759aaa2e34b8644d6964148f`
   (main line: `b1d978cb...c89`).
+- B.5 (2026-12-01): memguard under `VICTORY_LOW_RAM_MODE=1` and the `V5B_LIMITS` block for 16 GB / 8 GB
+  (CARD_ALL=0, no texture catch-up, 96 MB/frame staging, 4 spare blocks, soft texture budget 2560 MB,
+  card copies 1024 MB, the base's 80 % texture room with FG). Run analysis and profiles:
+  [docs/v5b/B5_RUNS_AND_LIMITS.md](docs/v5b/B5_RUNS_AND_LIMITS.md) (Russian).
