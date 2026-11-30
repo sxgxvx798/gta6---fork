@@ -59,6 +59,28 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's own memory, for [`title_memory`] under `VICTORY_XMEM_USED=title`:
+/// the physical pages it holds now (a count), and the bytes it committed
+/// through [`XMemVirtualAlloc`] since the start (victory-tapin `5244fd49`, by
+/// way of the RTX 5060 low-memory fork's V4.2).
+static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// What the title is told it uses (`VICTORY_XMEM_USED`): unset, all our
+/// process has committed, the layer's own memory and the card's mirrors
+/// included, as before; `title`, its own physical pages and committed memory,
+/// never more than the process's. On an 8 GB card with 16 GB of RAM the
+/// process figure alone read as far over the title's limit, and the title cut
+/// its streaming (textures late, low detail kept).
+fn used_is_title() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
+    *ON
+}
+
+fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
+    pages.saturating_mul(PAGE).saturating_add(committed).min(process)
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -576,6 +598,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
     }
     // For hosts that cannot be asked whether memory is a placeholder (Wine).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
@@ -1503,6 +1528,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
     1
 }
 
@@ -1522,6 +1548,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(gone.len())));
     if trace_sections() {
         let mut by_section = BTreeMap::new();
         for slice in &gone {
@@ -3879,7 +3906,12 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    let process = counters.PagefileUsage;
+    if used_is_title() {
+        let own = title_own_use(TITLE_PAGES.load(Ordering::Relaxed), TITLE_COMMITTED.load(Ordering::Relaxed), process);
+        return (limit, own);
+    }
+    (limit, process)
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -4291,6 +4323,13 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_titles_own_use_is_its_pages_and_commit_never_past_the_process() {
+        assert_eq!(title_own_use(16, 1 << 20, 64 << 20), 16 * PAGE + (1 << 20));
+        assert_eq!(title_own_use(1 << 20, 1 << 30, 2 << 30), 2 << 30);
+        assert_eq!(title_own_use(0, 0, 5), 0);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
