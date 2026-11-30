@@ -30,6 +30,11 @@ if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 if not defined VICTORY_NEUTRAL_ALPHA set "VICTORY_NEUTRAL_ALPHA=128"
 
 rem Base set = V4 streaming/memory fixes minus the flicker flags.
+rem V5.10: VICTORY_ACTIVATE_RAYS=1. Without the BVH builder this base leaves
+rem the screen probes' ray activation out, the probes keep stale values and
+rem far surfaces take a pink/violet/colour cast (trustno1 runs it by default
+rem since 2026-11-27, issue #2 there: no frame-rate cost measured). Not part
+rem of the translator hash; the pipeline is made once into cache-lowend.
 set V5_BASE=--series-s --dlss performance --no-menu-override ^
  --set VICTORY_LOW_RAM_MODE=1 ^
  --set VICTORY_HOLD_UNTIL_READY=1 ^
@@ -62,6 +67,7 @@ set V5_BASE=--series-s --dlss performance --no-menu-override ^
  --set VICTORY_AMBIENT_AIR=1.5 ^
  --set VICTORY_AMBIENT_SPECULAR=1 ^
  --set VICTORY_BVH_BUILDER=0 ^
+ --set VICTORY_ACTIVATE_RAYS=1 ^
  --set VICTORY_FULLSCREEN=1
 
 rem Texture pool compaction. V5.5 moved textures but never freed the old
