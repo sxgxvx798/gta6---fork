@@ -420,7 +420,23 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
+/// Alpha byte for the 1x1 neutral stand-in texture (`VICTORY_NEUTRAL_ALPHA`,
+/// default `0`: transparent alpha so alpha-tested foliage leaf cards and
+/// alpha-blended particles are cleanly discarded instead of rendering as solid
+/// opaque grey triangles while their texture waits for upload; opaque surfaces
+/// ignore alpha and still receive mid-grey RGB `0x80`. Set `128` for legacy
+/// opaque-grey behavior).
+fn neutral_alpha_from(raw: Option<&str>) -> u8 {
+    raw.and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(0)
+}
+
+fn neutral_alpha() -> u8 {
+    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| neutral_alpha_from(std::env::var("VICTORY_NEUTRAL_ALPHA").ok().as_deref()))
+}
+
+/// A 1x1 gray texture (RGBA = `0x80, 0x80, 0x80, neutral_alpha()`), in the
+/// place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
     TEXTURE
@@ -428,10 +444,12 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             let host = host()?;
             let device = &host.device;
             let (from, data) = host.upload_buffer(256)?;
+            let pixel: [u8; 4] = [0x80, 0x80, 0x80, neutral_alpha()];
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                std::ptr::write_bytes(data, 0, 256);
+                std::ptr::copy_nonoverlapping(pixel.as_ptr(), data, 4);
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -5904,6 +5922,15 @@ mod tests {
             assert!(neutral_for(&view(8), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn neutral_alpha_defaults_to_transparent_for_foliage_and_particles() {
+        assert_eq!(neutral_alpha_from(None), 0);
+        assert_eq!(neutral_alpha_from(Some("0")), 0);
+        assert_eq!(neutral_alpha_from(Some("128")), 128);
+        assert_eq!(neutral_alpha_from(Some("255")), 255);
+        assert_eq!(neutral_alpha_from(Some("invalid")), 0);
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

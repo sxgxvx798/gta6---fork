@@ -2438,8 +2438,44 @@ pub(crate) fn hold_until_ready() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HOLD_UNTIL_READY").is_none_or(|v| v != "0"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const RETURNED_IDLE_MS: u64 = 20_000;
+
+/// Adaptive protection window for textures that already returned once after
+/// eviction. On 8 GB cards, a fixed 20-second lock prevents abandoned-district
+/// textures from freeing VRAM during fast driving. Scales smoothly with DXGI
+/// VRAM utilization (`used / budget`) unless overridden via
+/// `VICTORY_RETURNED_IDLE_MS`.
+#[cfg(any(windows, test))]
+fn adaptive_returned_idle_ms_for(memory: Option<[u64; 4]>, override_ms: Option<u64>) -> u64 {
+    if let Some(ms) = override_ms {
+        return ms;
+    }
+    match memory {
+        Some([budget, used, ..]) if budget > 0 => {
+            let pct = used.saturating_mul(100) / budget;
+            if pct >= 92 {
+                0
+            } else if pct >= 86 {
+                1_500
+            } else if pct >= 78 {
+                5_000
+            } else {
+                RETURNED_IDLE_MS
+            }
+        }
+        _ => RETURNED_IDLE_MS,
+    }
+}
+
+#[cfg(windows)]
+fn returned_idle_ms(memory: Option<[u64; 4]>) -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_RETURNED_IDLE_MS").ok().and_then(|s| s.trim().parse::<u64>().ok())
+    });
+    adaptive_returned_idle_ms_for(memory, ov)
+}
 
 /// Since the start: host copies let go again after they came back once, and their bytes.
 #[cfg(windows)]
@@ -2480,10 +2516,13 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
     let hold = hold_until_ready();
+    let returned_ms = returned_idle_ms(memory);
     let idle_for = |r: &Resource| {
-        if hold && r.host.gone.load(Relaxed) { idle_ms.max(RETURNED_IDLE_MS) } else { idle_ms }
+        if hold && r.host.gone.load(Relaxed) { idle_ms.max(returned_ms) } else { idle_ms }
     };
-    // With a limit, the longest idle first (returned copies go last: bit 63).
+    // With a limit, the longest idle first (returned copies go last when
+    // protection is active; under severe VRAM pressure >= 92%, returned_ms == 0
+    // so abandoned-district textures evict by true age).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
@@ -2491,7 +2530,7 @@ pub(crate) fn let_go_idle() {
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_for(r), IDLE_FRAMES) {
-                let returned = hold && r.host.gone.load(Relaxed);
+                let returned = hold && returned_ms > 0 && r.host.gone.load(Relaxed);
                 by_age.push((u64::from(returned) << 63 | used & 0xffff_ffff, at));
             }
         }
@@ -5634,5 +5673,16 @@ float4 lit() : SV_Target { return 1.0; }
         drop(held);
         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
         resource_release(view);
+    }
+
+    #[test]
+    fn returned_idle_ms_adapts_to_vram_pressure() {
+        let budget = 7000u64 << 20;
+        assert_eq!(adaptive_returned_idle_ms_for(None, None), 20_000);
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5000 << 20, 0, 0]), None), 20_000); // 71%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 5600 << 20, 0, 0]), None), 5_000);  // 80%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6160 << 20, 0, 0]), None), 1_500);  // 88%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), None), 0);      // 93%
+        assert_eq!(adaptive_returned_idle_ms_for(Some([budget, 6510 << 20, 0, 0]), Some(12_000)), 12_000);
     }
 }
