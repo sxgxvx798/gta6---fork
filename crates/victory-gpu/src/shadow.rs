@@ -2842,9 +2842,64 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
+///
+/// V5.8, ported from crbns/victory-tapin 7343b3e6 (r18 "WC BAR flicker
+/// fix"), tapin's notes: run 20261127-212048 (first with it, RTX 3070):
+/// 3,247 buffers, 435 MB, cpu_prepare 47 -> 35 ms, but the ground flickered
+/// and a head's vertices went to one point. 3,189 of those buffers were
+/// under 1 MiB: the small buffers shaders write were left on the card too,
+/// their title memory then held older bytes, and a refresh of a 64 KiB page
+/// the title wrote (small buffers share pages) put those over what shaders
+/// wrote. So now ([`wc_bar_takes`], [`Shadow::gpu_writes`]):
+/// - a buffer shaders may write goes to the mapping only from
+///   [`wc_bar_written_min`] up (never with `VICTORY_WC_BAR_READONLY=1`);
+///   one they may not, at any size;
+/// - shader writes declared in a mapped copy follow the rule two-sided
+///   copies follow: left on the card only with `VICTORY_WC_NO_BACK=1` from
+///   `VICTORY_WC_NO_BACK_MIN_KB` up, else fetched back;
+/// - `VICTORY_WC_BAR_LEAVE_ALL=1`: as before the fix (every buffer, every
+///   write left): the flickering V4 behaviour, for A/B only.
+/// The fence (`VICTORY_WC_BAR_FENCED`) and `VICTORY_WC_KEEP_WRITTEN` parts
+/// of 7343b3e6 are not ported (both off by default there).
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_WC_BAR_LEAVE_ALL=1`: [`wc_bar`] as first made (every
+/// write-combined buffer mapped, whatever shaders do, and all their writes
+/// left on the card). Reproduces the flicker; for A/B only.
+fn wc_bar_leave_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_BAR_LEAVE_ALL"))
+}
+
+/// `VICTORY_WC_BAR_READONLY=1`: only buffers shaders may not write (made
+/// without unordered access) go to the mapping; the rest keep two sides.
+fn wc_bar_readonly() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_BAR_READONLY"))
+}
+
+/// The smallest buffer shaders may write that goes to the mapping, in bytes
+/// (`VICTORY_WC_BAR_WRITTEN_MIN_KB`). Unset: with `VICTORY_WC_NO_BACK=1` its
+/// `VICTORY_WC_NO_BACK_MIN_KB` (the buffers whose shader writes stay on the
+/// card with two sides as well), else none (`u64::MAX`).
+fn wc_bar_written_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        match std::env::var("VICTORY_WC_BAR_WRITTEN_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(kb) => kb.saturating_mul(1024),
+            None if wc_no_back() => wc_no_back_min(),
+            None => u64::MAX,
+        }
+    })
+}
+
+/// Whether [`wc_bar`] maps a write-combined title buffer of `len` bytes;
+/// `unordered`: shaders may write it. One it does not keeps two sides.
+fn wc_bar_takes(len: u64, unordered: bool) -> bool {
+    wc_bar_leave_all() || !unordered || !wc_bar_readonly() && len >= wc_bar_written_min()
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3965,9 +4020,13 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        // A mapped copy's under the same rule as one with two sides (but
+        // with `VICTORY_WC_BAR_LEAVE_ALL=1`): small results the title reads
+        // back, and bytes a refresh of a shared page would put back over
+        // (tapin 7343b3e6).
+        let no_back = wc_no_back() && self.len >= wc_no_back_min();
+        let bar = self.mapped && !self.window;
+        if (self.card.is_some() && no_back || bar && (no_back || wc_bar_leave_all())) && self.write_combined() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
@@ -5868,6 +5927,9 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// Whether shaders may write it (the title made it with
+    /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`; `true` when not known).
+    unordered: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5942,11 +6004,18 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_buffer(resource, start, len, true);
+}
+
+/// [`register`], saying whether shaders may write the buffer (`unordered`:
+/// its title resource allows unordered access; [`wc_bar_takes`]).
+pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, unordered: bool) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            unordered,
         },
     );
 }
@@ -6107,8 +6176,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
+        // Not one shaders may write that `wc_bar_takes` keeps with two sides.
         if wc_bar()
             && is_write_combined(key.0, len)
+            && wc_bar_takes(len, entry.unordered)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
             crate::host::name(&buffer, || {
