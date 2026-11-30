@@ -4394,6 +4394,23 @@ impl Shadow {
         }
     }
 
+    /// [`Shadow::changed`] of each of `runs`, under one lock (trustno1
+    /// #2530: one lock a refresh part instead of one each 4 KiB).
+    fn changed_many(&self, runs: &[(usize, usize)]) {
+        if !keeps() || runs.iter().all(|r| r.0 >= r.1) {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for &(from, to) in runs.iter().filter(|r| r.0 < r.1) {
+            for piece in self.pieces(from, to) {
+                kept.0[piece] = false;
+            }
+        }
+    }
+
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
@@ -4786,8 +4803,13 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                // (Stored only when it changes: a shared line every part
+                // of a refresh wrote; trustno1 #2530.)
+                let prev = self.watched.load(Ordering::Relaxed);
+                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                if next != prev {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -4921,7 +4943,7 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() { runs } else { by_parts(runs, &again_at, &crate::watch::parts_written(&again_at)) };
         if refresh_split() {
             for &(a, b, known) in &runs {
                 REFRESH_SPLIT[if known { 3 } else { 2 }].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -5018,6 +5040,8 @@ impl Shadow {
                 at = next;
             }
         }
+        let mut dirty: Vec<(usize, usize)> = Vec::new();
+        let mut echo = [0u64; 2];
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5036,17 +5060,30 @@ impl Shadow {
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo[0] += (next - at) as u64;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo[1] += (next - at) as u64;
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        let (lo, hi) = (at - start, next - start);
+                        match dirty.last_mut() {
+                            Some((_, end)) if *end == lo => *end = hi,
+                            _ => dirty.push((lo, hi)),
+                        }
                     }
                     at = next;
                 }
             }
         });
+        // Counters and marks once for the whole range (trustno1 #2530).
+        for (i, &n) in echo.iter().enumerate() {
+            if n != 0 {
+                ECHO[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        if !dirty.is_empty() {
+            self.changed_many(&dirty);
+            self.card_changed_runs(dirty.into_iter());
+        }
         to - from
     }
 
@@ -5071,6 +5108,12 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let upcheck = crate::host::upcheck::on();
+        // What changed and the counters, noted once after the loop (trustno1
+        // #2530: the locks of `changed`/`card_changed_runs` and four shared
+        // counters were taken for each 64 KiB page).
+        let mut send = [0u64; 4];
+        let mut all_runs: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5084,25 +5127,37 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let was = upcheck.then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let base = at - start;
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                    match all_runs.last_mut() {
+                        Some((_, end)) if *end == base + a => *end = base + a + len,
+                        _ => all_runs.push((base + a, base + a + len)),
+                    }
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                send[0] += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    send[1] += n as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                send[2] += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                send[3] += runs.len() as u64;
                 at += n;
             }
         });
+        if !all_runs.is_empty() {
+            self.changed_many(&all_runs);
+            self.card_changed_runs(all_runs.into_iter());
+        }
+        for (i, &n) in send.iter().enumerate() {
+            if n != 0 {
+                SEND[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
         to - from
     }
 
