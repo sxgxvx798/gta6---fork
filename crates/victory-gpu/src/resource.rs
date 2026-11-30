@@ -2759,6 +2759,11 @@ pub(crate) fn drain_moves() -> Vec<u64> {
         return Vec::new();
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    // (V5.9: not near or over the budget, under host pressure, or while the
+    // breaker holds: `crate::pool::moves_allowed`.)
+    if !crate::pool::moves_allowed(memory) {
+        return Vec::new();
+    }
     let over = cold_frames > 0 && memory.is_some_and(|[budget, used, ..]| used >= budget);
     let classes = crate::pool::moving(over);
     if classes.is_empty() {

@@ -509,7 +509,8 @@ fn sweep() {
         }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
-    let _ = crate::resource::drain_moves();
+    // (Pool moves run in the texture pass, which makes the moved textures'
+    // slots due: `Draw::heap_textures`, `crate::resource::drain_moves`.)
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();

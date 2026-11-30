@@ -341,6 +341,10 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
 const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
+/// Pool moves ([`crate::resource::drain_moves`]) run only in texture passes
+/// with fewer slots due than this: they compete with first uploads.
+const MOVES_WHEN_DUE_UNDER: usize = 256;
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3743,6 +3747,19 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // Textures in texture blocks that drain let go to be made again
+        // (`VICTORY_POOL_DRAIN`/`COMPACT`; once a second at most), while
+        // few slots are due and the card has room: their slots are made due
+        // so the pass remakes them and the old copies go (V5.9; V5.4/V5.5
+        // ran this from the sweep and dropped the result, so nothing showed
+        // the new copies and the old ones were never freed).
+        if frame_pass && room && on_time < MOVES_WHEN_DUE_UNDER {
+            let starts = crate::resource::drain_moves();
+            if !starts.is_empty() {
+                let due = host.texture_slots_moved(&starts, frame);
+                crate::pool::note_move_slots(due as u64);
+            }
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

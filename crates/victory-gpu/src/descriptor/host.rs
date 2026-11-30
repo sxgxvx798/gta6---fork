@@ -2602,6 +2602,34 @@ impl HostHeap {
         slots.len()
     }
 
+    /// The placed textures whose memory starts at `starts` had their host
+    /// copies let go to be made again in another texture block
+    /// (`crate::resource::drain_moves`, `VICTORY_POOL_DRAIN`/`COMPACT`):
+    /// their slots are due from `frame` on, so the texture pass makes the
+    /// copy anew and the slots stop showing (and holding) the old one.
+    /// Without this the old copies stayed alive behind their slots, the new
+    /// ones took fresh room, and blocks grew instead of emptying (V5.5 run
+    /// diag_v5_20261130-233852: 51,048 moves, 2 blocks emptied). Slots tables
+    /// read are left to their draws. From crbns/victory-tapin 3dba942c
+    /// (`texture_slots_regrow`). Returns how many slots it made due.
+    pub(crate) fn texture_slots_moved(&self, starts: &[u64], frame: u64) -> usize {
+        if self.sampler || starts.is_empty() {
+            return 0;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
     /// Makes the slots of the textures filled with less than was mapped
     /// ([`read_short`]) due from the next frame on. Returns how many.
     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {

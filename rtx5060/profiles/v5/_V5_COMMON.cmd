@@ -64,8 +64,9 @@ set V5_BASE=--series-s --dlss performance --no-menu-override ^
  --set VICTORY_BVH_BUILDER=0 ^
  --set VICTORY_FULLSCREEN=1
 
-rem Texture pool compaction (V5.5: really moves textures now). Untested in
-rem gameplay: not in PLAY_STABLE until a diagnostic run shows pool_moved > 0
-rem with no new artifacts.
+rem Texture pool compaction. V5.5 moved textures but never freed the old
+rem copies (run diag_v5_20261130-233852: VRAM over budget, 4.8 fps). V5.9
+rem fixes that (slots remade, breaker, no moves at >=95% VRAM) but is
+rem unverified: only PLAY_DIAGNOSTIC and PLAY_EXPERIMENTAL use it.
 set V5_COMPACT=--set VICTORY_POOL_DRAIN=1 --set VICTORY_POOL_COMPACT=1
 exit /b 0

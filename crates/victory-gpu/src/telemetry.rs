@@ -62,7 +62,7 @@ vic_tex_filled_mb,vic_tex_tiles_mb,vic_targets_mb,vic_tex_pool_blocks_mb,vic_tex
 vic_shadow_card_mb,vic_tex_staging_mb,vic_spare_scratch_mb,\
 oom_errors,reclaims,reclaim_retries_ok,sl_vram_warns,pressured,\
 null_slot_clips,max_title_slot,neutral_standins,tex_evicted,tex_returned,tex_let_go_again,tex_reuploaded,tex_wait_no_room,tex_wait_no_place,\
-pool_drain_chosen,pool_drain_emptied,pool_drain_given_up,pool_moved,pool_moved_mb,pool_live_tracked\n";
+pool_drain_chosen,pool_drain_emptied,pool_drain_given_up,pool_moved,pool_moved_mb,pool_live_tracked,pool_move_slots,pool_moves_broken\n";
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -175,7 +175,7 @@ pub(crate) fn record(w: FrameWindow) {
     let tex_wait_no_room = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
     let tex_wait_no_place = crate::draw::HEAP_TEXTURES_NO_PLACE[0].load(Ordering::Relaxed);
     // V5.5: whether pool drain/compaction really moves textures (V5.3/V5.4 never did).
-    let [pool_drain_chosen, pool_drain_emptied, pool_drain_given_up, pool_moved, pool_moved_bytes, pool_live_tracked] =
+    let [pool_drain_chosen, pool_drain_emptied, pool_drain_given_up, pool_moved, pool_moved_bytes, pool_live_tracked, pool_move_slots, pool_moves_broken] =
         crate::pool::drain_counts();
 
     if w.over_100ms > 0 {
@@ -226,7 +226,7 @@ pub(crate) fn record(w: FrameWindow) {
     let _ = writeln!(
         state.writer,
         "{elapsed:.2},{},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -288,6 +288,8 @@ pub(crate) fn record(w: FrameWindow) {
         pool_moved,
         pool_moved_bytes / MIB,
         pool_live_tracked,
+        pool_move_slots,
+        pool_moves_broken,
     );
     let _ = state.writer.flush();
 }

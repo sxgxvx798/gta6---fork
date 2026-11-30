@@ -3,11 +3,11 @@ setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 rem ============================================================================
 rem PROJECT VICTORY RTX 5060 V5 — PLAY_PERFORMANCE.cmd
-rem Max real FPS without lowering texture quality: STABLE + pool compaction,
-rem texture room 92% (V4), FG 2X. Compaction is unverified: watch for flicker.
+rem Max real FPS without lowering texture quality: STABLE settings (V5.9: compaction moved to DIAGNOSTIC/EXPERIMENTAL only),
+rem texture room 92% (V4), FG 2X.
 rem ============================================================================
 call "%~dp0_V5_COMMON.cmd" || exit /b 2
-"%VICTORY_EXE%" play "%VICTORY_GAME_DIR%\game_scarlett_master.exe" %V5_BASE% %V5_COMPACT% ^
+"%VICTORY_EXE%" play "%VICTORY_GAME_DIR%\game_scarlett_master.exe" %V5_BASE% ^
   --framegen 2 --fg-type dlss --fps 30 ^
   --set VICTORY_TEXTURE_ROOM_PERCENT=92
 exit /b %errorlevel%

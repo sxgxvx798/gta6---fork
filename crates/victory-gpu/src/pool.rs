@@ -163,7 +163,7 @@ const DRAIN_GIVE_UP_MS: u64 = 30_000;
 const DRAIN_AGAIN_MS: u64 = 120_000;
 const DRAIN_YOUNG_MS: u64 = 10_000;
 
-pub(crate) static DRAIN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) static DRAIN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const D_CHOSEN: usize = 0;
 const D_EMPTIED: usize = 1;
 const D_GIVEN_UP: usize = 2;
@@ -172,19 +172,67 @@ const D_MOVED_BYTES: usize = 4;
 const D_MOVED_COLD: usize = 5;
 const D_WROTE: usize = 6;
 const D_SLOTS: usize = 7;
+/// Times the V5.9 breaker stopped moves ([`note_moves`]).
+const D_BROKEN: usize = 8;
 
 pub(crate) fn note_moves(n: u64, bytes: u64, cold: u64, wrote: u64, slots: u64) {
-    for (i, &v) in [n, 0, 0, n, bytes, cold, wrote, slots].iter().enumerate() {
+    // (V5.4 added `n` to D_CHOSEN too: the CSV's pool_drain_chosen counted
+    // moved textures, not blocks chosen.)
+    for (i, &v) in [0, 0, 0, n, bytes, cold, wrote, slots].iter().enumerate() {
         DRAIN[i].fetch_add(v, Ordering::Relaxed);
     }
+    if bytes > 0 && MOVED_SINCE_EMPTIED.fetch_add(bytes, Ordering::Relaxed) + bytes >= MOVES_BREAK_BYTES {
+        // Moving without blocks emptying: the moves cost uploads and second
+        // copies and give nothing back. Stop, give up the draining blocks,
+        // and try again later ([`moves_allowed`], `Pool::choose_drain`).
+        MOVED_SINCE_EMPTIED.store(0, Ordering::Relaxed);
+        MOVES_PAUSED_UNTIL.store(now() + MOVES_PAUSE_MS, Ordering::Relaxed);
+        GIVE_UP_ALL.store(true, Ordering::Relaxed);
+        DRAIN[D_BROKEN].fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            "texture pool moves: {} MiB moved and no block emptied; moves paused for {} s",
+            MOVES_BREAK_BYTES >> 20,
+            MOVES_PAUSE_MS / 1000
+        );
+    }
+}
+
+/// Slots made due for moved textures (`HostHeap::texture_slots_moved`).
+pub(crate) fn note_move_slots(slots: u64) {
+    DRAIN[D_SLOTS].fetch_add(slots, Ordering::Relaxed);
+}
+
+/// V5.9 breaker: bytes moved since a draining block last emptied, and how
+/// many may go so before moves stop. Each draining block holds at most a
+/// block of live bytes; 16 drain at once at most, so a working compaction
+/// empties one well before 1 GiB has moved.
+static MOVED_SINCE_EMPTIED: AtomicU64 = AtomicU64::new(0);
+const MOVES_BREAK_BYTES: u64 = 1 << 30;
+const MOVES_PAUSE_MS: u64 = 120_000;
+static MOVES_PAUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+static GIVE_UP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether textures may be moved out of draining blocks now: not while the
+/// breaker holds ([`note_moves`]), and not with the card's memory at 95 % of
+/// its budget or more, or the PC's memory pressured: a move makes the new
+/// copy before the old one goes (V5.5 run: VRAM went past the budget,
+/// 3,444 Streamline VRAM warnings, 2,065 reclaims).
+pub(crate) fn moves_allowed(memory: Option<[u64; 4]>) -> bool {
+    if now() < MOVES_PAUSED_UNTIL.load(Ordering::Relaxed) {
+        return false;
+    }
+    if crate::residency::pressured() {
+        return false;
+    }
+    !memory.is_some_and(|[budget, used, ..]| u128::from(used) * 100 >= u128::from(budget) * 95)
 }
 
 /// For telemetry: blocks chosen to drain, drained empty and given back,
 /// given up on; textures moved out and their bytes; live textures tracked.
-pub(crate) fn drain_counts() -> [u64; 6] {
+pub(crate) fn drain_counts() -> [u64; 8] {
     let d = |i: usize| DRAIN[i].load(Ordering::Relaxed);
     let tracked = if tracking() { TEXTURES.try_lock().map_or(0, |p| p.live.len() as u64) } else { 0 };
-    [d(D_CHOSEN), d(D_EMPTIED), d(D_GIVEN_UP), d(D_MOVED), d(D_MOVED_BYTES), tracked]
+    [d(D_CHOSEN), d(D_EMPTIED), d(D_GIVEN_UP), d(D_MOVED), d(D_MOVED_BYTES), tracked, d(D_SLOTS), d(D_BROKEN)]
 }
 
 /// Number of frames a texture must be unused before being moved from hot blocks
@@ -720,6 +768,7 @@ impl<B: Clone> Pool<B> {
                         *block = None;
                         self.given += 1;
                         DRAIN[D_EMPTIED].fetch_add(1, Ordering::Relaxed);
+                        MOVED_SINCE_EMPTIED.store(0, Ordering::Relaxed);
                         continue;
                     }
                     spare += 1;
@@ -773,6 +822,17 @@ impl<B: Clone> Pool<B> {
                 DRAIN[D_GIVEN_UP].fetch_add(1, Ordering::Relaxed);
                 self.no_fit = None;
             }
+        }
+        if GIVE_UP_ALL.swap(false, Ordering::Relaxed) {
+            for block in self.blocks.iter_mut().flatten().filter(|b| b.draining != 0) {
+                block.draining = 0;
+                block.again_at = now + DRAIN_AGAIN_MS;
+                DRAIN[D_GIVEN_UP].fetch_add(1, Ordering::Relaxed);
+            }
+            self.no_fit = None;
+        }
+        if now < MOVES_PAUSED_UNTIL.load(Ordering::Relaxed) {
+            return;
         }
         let draining = self.blocks.iter().flatten().filter(|b| b.draining != 0).count();
         if compact_on() {
