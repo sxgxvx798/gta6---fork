@@ -1,0 +1,110 @@
+# V5B — Стратегия B: свежая база trustno1 v2026.11.30.03
+
+Дата: 30.11.2026. Статус: **экспериментальная сборка, в игре не проверена.** Основной сборкой
+остаются V2/V4/V5 (Стратегия A, PR #1). V5B их не заменяет, пока нет сравнительных заездов.
+
+## 1. Что это
+- База: `trustno1-coder/VIctory-NVIDIA` тег v2026.11.30.03, коммит `e1251c31`. Это примерно на 2 250 коммитов
+  новее нашей базы `63b902fe`. В ней уже есть все CPU-PR сообщества, которые в A не переносились:
+  #2530, #2604, #2814, #2854, #2607 и сотни других.
+- Поверх базы перенесены только проверенные фиксы под 16 ГБ RAM / 8 ГБ VRAM: коммиты B.1–B.4 и настройки
+  лаунчеров. Каждый новый код-фикс выключен по умолчанию и включается ключом. Поэтому `PLAY_B_VANILLA`
+  показывает чистую базу, а `PLAY_B_STABLE` — базу с нашими фиксами.
+- **Хеш транслятора V5B: `7ff85b12936e93f69f07941fe030b7a316b1232d759aaa2e34b8644d6964148f`.** У основной линии
+  хеш `b1d978cb…c89`. Хеши разные, поэтому у V5B свой кеш шейдеров. Хеш посчитан в облаке через `cargo check`
+  под `x86_64-pc-windows-msvc`. Наши коммиты транслятор не трогают.
+
+## 2. Изоляция от V1–V5 (что гарантирует `_V5B_COMMON.cmd`)
+| Что | V1–V5 | V5B |
+|---|---|---|
+| Кеш шейдеров | `%LOCALAPPDATA%\VIctory\cache-lowend` | `%LOCALAPPDATA%\VIctory\cache-strategyB` (если путь содержит `cache-lowend`, лаунчер отказывается стартовать) |
+| Настройки F1, логи | `%LOCALAPPDATA%\victory` | `<папка сборки>\home` (`victory-settings.txt` копируется один раз) |
+| Сейвы | `%LOCALAPPDATA%\victory\data` | `<папка сборки>\data`: **копия**, сделанная при первом старте (robocopy). Оригиналы V5B не пишет |
+| WC_BAR | 0 | 0 (1 только в `PLAY_B_EXPERIMENTAL_WCBAR`) |
+
+Почему кеш должен быть назван явно: база (`5baad7e3`) при старте **удаляет шейдеры другого транслятора** в
+кеше по умолчанию. Если кеш задан через `VICTORY_CACHE_DIR`, он не трогается. Все лаунчеры V5B задают кеш всегда.
+
+**Не запускайте из этой ветки штатные `Play-VIctory.cmd`, `Play-MyRig.cmd`, `PLAY_FRAMEGEN.cmd` и `PLAY_FACES_FIX.cmd`.**
+Они работают с общей `%LOCALAPPDATA%\victory`: настройки, сейвы и кеш по умолчанию. cache-lowend они не трогают,
+но всё остальное общее. Используйте только `rtx5060\profiles\v5b\*.cmd`.
+
+## 3. Матрица переноса: наши фиксы A → база B
+| Наш фикс (коммит в A) | Что в базе B | Решение |
+|---|---|---|
+| Телеметрия CSV раз в секунду (05078ecd, f2f3c788, колонки V5.5) | Нет. Есть только покадровый `VICTORY_BENCH_CSV` | **B.4 перенесено.** Те же колонки и порядок. Чего в базе нет, пишется пустым, не 0. Добавлены `b_gone_neutral`, `b_low_ram_mode`, `b_xmem_title` |
+| Давление RAM для 16 ГБ + гистерезис shared GPU (009f4ef3, a1321c66, 2644f70d) | Давление при free RAM ≤ 3 ГиБ, снятие при ≥ 5 ГиБ. На 16 ГБ со сжатием памяти free 200–600 МБ, то есть давление весь заезд | **B.2 перенесено** (`VICTORY_LOW_RAM_MODE=1`): вход при commit ≤ 3 ГиБ, free ≤ 192 МиБ или shared ≥ 4 ГиБ; выход при 4,5 ГиБ / 384 МиБ / < 3,5 ГиБ. Prefetch 32 МБ/кадр под давлением (правило V2) |
+| `XMEM_USED=title` (2553ad5e, из tapin) | Нет: игре сообщается commit всего процесса (в коде помечено как shortcut) | **B.3 перенесено** |
+| `--no-menu-override` + переживает рестарт (6f7f613b, e6c7763b) | Нет: сохранённое в F1 перебивает лаунчер | **B.1 перенесено** |
+| 737 855 title-слотов (a1321c66) | По умолчанию 393 216 dynamic, то есть 606 783 title. `VICTORY_DYNAMIC_SLOTS` учитывается | **Ключ в лаунчере** `DYNAMIC_SLOTS=262144`. Проверять по `null_slot_clips`, `max_title_slot`, `dropped_draws` |
+| `RESIDENCY_PRIORITY` (2553ad5e) | Есть своя реализация | Уже в базе, включено в STABLE |
+| `QUEUE_FRESH_FIRST` (2553ad5e) | Недавно семплированные слоты обслуживаются первыми (`Due::ordered_with`) | Заменено базой, не переносили |
+| Жёсткий лимит бюджета DXGI (4817e3b9) | `VICTORY_VRAM_BUDGET_MB` | Уже в базе |
+| E_INVALIDARG в prelude (89d70ee3) | `pool::is_pooled`, `BlockGrowth::Deferred` | Уже в базе |
+| 71add4c9, cf338eab (чёрные и мерцающие текстуры) | `heads_meet`, `try_lock` | Уже в базе |
+| SPARE 768 → 128 МБ на 16 ГБ (85abe427, d7dd1d55) | `send::kept()`: 128 МБ при RAM < 24 ГиБ, плюс `scaled_default` | Уже в базе |
+| Петля 1 Гц: откаты, тёплые резервы (d7dd1d55) | `keeps_under_pressure`, `trim_line` | Причину (вечное давление) снимает B.2, остальное уже в базе |
+| `CARD_WINDOW_UPLOAD_MB`, `STAGE_POOL_MB` (d7dd1d55) | Таких ключей нет, размеры по `small_host_ram` | Не переносили |
+| `HOLD_UNTIL_READY`, адаптивный `RETURNED_IDLE_MS` (a1321c66, 79d0973f, c717734a) | Другая система выселения: метки семплирования, `SLOT_EVICT_ASIDE`/`KEPT`, `GONE_NEUTRAL` | Не переносили, заменено базой |
+| `NEUTRAL_ALPHA=128` (c717734a) | Заглушка 0x80 во всех каналах, это и есть 128 | Не нужно |
+| Streamline: GC proxy, eWarnOutOfVRAM, освобождение VRAM DLSS-G, запас для 3X (6f7f613b, d7dd1d55) | Своя логика (`FRAMEGEN_ROOM_RESERVE`, `FRAMEGEN_REARM`) | Не переносили. Смотреть в заезде |
+| midrange sift, `COMING_AT_SUBMIT` (f33692ae) | `FRONT_SIFT`/`FLUSH_SIFT` включены по умолчанию, `COMING_AT_SUBMIT` выключен | В STABLE включён `COMING_AT_SUBMIT=1`, как в V2 |
+| V5.2 (c267dc88), порты 36c23d49, 06ff01a6, 897b0f92, 9780f5c4, a4414ab0 | Есть | Уже в базе |
+| V5.6 (#2530), V5.7 (#2604) | Есть целиком, оригинальные PR | Уже в базе |
+| V5.8 WC BAR от tapin | Своя защита: `WC_BAR=1` только с порогом `WC_NO_BACK_MIN_KB` | Не переносили. WC_BAR=0; есть отдельный эксперимент |
+| V5.3–V5.9: дренаж и компакция пула | Нет | **Не переносили**: в игре не проверено, V5.5 утекал |
+| Ключи только из moxya-ветки (`TEXTURE_LOOK_ONCE`, `STAGING_NO_ZERO`, `PIPELINE_WAIT_ONCE`, `BVH_BUILDER`, `HDR`, `REFLEX`, `KEY_*`) | Нет | В лаунчерах V5B не задаются |
+
+## 4. Сборка на ноутбуке (отдельная папка, V1–V5 не трогаются)
+```powershell
+cd G:\gta\VICTORY_5060_DEV
+git clone https://github.com/sxgxvx798/gta6---fork victory-src-v5b   # или: cd victory-src; git worktree add ..\victory-src-v5b
+cd victory-src-v5b
+git fetch origin victory-5060-v5b
+git checkout -B victory-5060-v5b FETCH_HEAD
+$env:CARGO_TARGET_DIR = "G:\gta\VICTORY_5060_DEV\target-v5b"      # отдельный target: не смешивать с A
+cargo test -p victory-gpu --lib residency telemetry
+cargo test -p victory-hle --lib the_titles_own_use
+cargo test -p victory no_menu_override
+$env:RUSTFLAGS = "-C target-cpu=znver4"; $env:CARGO_PROFILE_RELEASE_LTO = "thin"; $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
+cargo build --release --bin victory
+[System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("G:\gta\VICTORY_5060_DEV\target-v5b\release\victory.exe")).Contains("7ff85b12936e93f69f07941fe030b7a316b1232d759aaa2e34b8644d6964148f")
+```
+Пакет: новая папка `G:\gta\VICTORY_5060_BUILD_V5B\`:
+- `victory.exe` из `target-v5b\release`;
+- `rtx5060\profiles\v5b\*.cmd` в корень папки;
+- `rtx5060\tools\*.ps1` в `tools\`;
+- `nvidia-sdk\` и `amd-sdk\`: **копией** из папки V4/V5. V4/V5 не перемещать.
+
+Если в V5B понадобится D3D12 Agility SDK или новый Streamline, его ставят штатные `Get-*.cmd` этой ветки.
+Ставить только в папку V5B.
+
+## 5. План заездов (один маршрут, как для V5)
+1. `PRELOAD_B_SHADERS.cmd`: один раз заполнить `cache-strategyB`. Он прогревает шейдеры и запускает игру.
+   Без прогрева первый заезд будет с фризами компиляции, и сравнивать его нельзя.
+2. `PLAY_B_VANILLA.cmd`, 20 минут: чистая база. Сейв → 2 минуты пешком → 15 минут езды → резкие повороты камеры.
+3. `PLAY_B_STABLE.cmd`, тот же маршрут: база с нашими фиксами.
+4. Сравнить `logs\*_internal.csv` с CSV V4 и V5. Колонки: `rendered_fps`, `p99_ms`, `over_100ms`,
+   `cpu_submit_ms`, `proc_private_mb`, `page_faults_s`, `dxgi_vram_used_mb`/`budget`, `dxgi_shared_used_mb`,
+   `pressured`, `null_slot_clips`, `max_title_slot`, `dropped_draws`. Плюс внешний монитор:
+   жёсткие ошибки страниц, commit.
+5. Если мерцания нет и STABLE не хуже VANILLA: `PLAY_B_DIAGNOSTIC.cmd` (покадровый CSV), затем
+   `PLAY_B_EXPERIMENTAL.cmd` (KEEP_RAM_GB=6). `PLAY_B_EXPERIMENTAL_WCBAR.cmd` запускать последним;
+   при мерцании сразу выйти.
+
+Критерии в пользу B: rendered fps в мире выше V4 (~11) на том же маршруте. Нет мерцания и чёрных текстур.
+`pressured` не висит в 1 весь заезд. Hard faults и private bytes не выше V4.
+
+Подсказки, если что-то не так:
+- Мерцание при WC_BAR=0: добавить в строку запуска лаунчера `--set VICTORY_WINDOWS_BAR_MB=0`. На 16 ГБ база
+  по умолчанию кладёт окна памяти игры в BAR. `set` перед лаунчером не сработает: `victory play` очищает
+  переменные `VICTORY_*`, ключи доходят только через `--set`.
+- Много `dropped_draws` при `DYNAMIC_SLOTS=262144`: убрать этот ключ (база берёт 393 216).
+- Много `null_slot_clips`: ключ оставить.
+
+## 6. Что проверено и что нет
+- Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
+  `x86_64-pc-windows-msvc`. Предупреждения clippy есть только в строках базы, не в наших.
+- Проверен хеш транслятора `7ff85b12…`.
+- **Не проверено:** `cargo test` (тесты нужно запускать на Windows), сборка exe, любые заезды в игре.
+  Цифр FPS для V5B пока нет.

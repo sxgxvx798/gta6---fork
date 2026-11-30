@@ -86,10 +86,13 @@ rem   RESIDENCY_PRIORITY   targets/depth/UAV stay in VRAM first (this base has i
 rem   DYNAMIC_SLOTS   V3   262144 dynamic -> 737,855 title view slots (base default 393,216
 rem                        leaves 606,783; V3 saw black textures past that). Telemetry
 rem                        columns null_slot_clips / max_title_slot / dropped_draws decide.
+rem   COMING_AT_SUBMIT V2  the heap pass is waited for at submission (V2 setting; the
+rem                        base has it, off by default). FRONT/FLUSH_SIFT are on there.
 set V5B_FIXES=--set VICTORY_LOW_RAM_MODE=1 ^
  --set VICTORY_XMEM_USED=title ^
  --set VICTORY_RESIDENCY_PRIORITY=1 ^
- --set VICTORY_DYNAMIC_SLOTS=262144
+ --set VICTORY_DYNAMIC_SLOTS=262144 ^
+ --set VICTORY_COMING_AT_SUBMIT=1
 
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"
