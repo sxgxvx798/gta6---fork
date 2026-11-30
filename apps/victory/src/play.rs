@@ -273,6 +273,13 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Leave the values saved in the F1 menu (`victory-settings.txt`) out of
+    /// this start and of its warm-up and F1 restarts, so a launcher's own
+    /// options decide (A/B runs: a saved frame generation 3X otherwise beat
+    /// the launcher's 2X, and a warm-up restart lost the flag). The menu's
+    /// file is not changed. (RTX 5060 low-memory fork, e6c7763b.)
+    #[arg(long)]
+    pub(crate) no_menu_override: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -1387,7 +1394,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let menu = if o.no_menu_override {
+        Vec::new()
+    } else {
+        parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default())
+    };
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1589,6 +1600,9 @@ fn restart_args(o: &Play) -> String {
     for more in &o.more {
         args.extend(["--set".to_owned(), quoted(more)]);
     }
+    if o.no_menu_override {
+        args.push("--no-menu-override".to_owned());
+    }
     args.join(" ")
 }
 
@@ -1763,6 +1777,7 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            no_menu_override: false,
         }
     }
 
@@ -1784,6 +1799,26 @@ mod tests {
             gone,
             ["victory_framegen", "Victory_Fps", "victory_lowercase"]
         );
+    }
+
+    /// `--no-menu-override` reaches the warm-up and F1 restarts, and only
+    /// with it: a restart that lost it let a saved F1 value (frame generation
+    /// 3X) beat the launcher's own (2X) on the RTX 5060 laptop.
+    #[test]
+    fn no_menu_override_survives_a_restart() {
+        let kept = Play { no_menu_override: true, ..options() };
+        let args = restart_args(&kept);
+        assert!(args.split_whitespace().any(|a| a == "--no-menu-override"), "{args}");
+        assert!(!restart_args(&options()).split_whitespace().any(|a| a == "--no-menu-override"));
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        use clap::Parser;
+        let parsed = Line::try_parse_from(["x", "--series-s", "--fps", "30", "--no-menu-override"]).unwrap().play;
+        assert!(parsed.no_menu_override);
+        assert!(!Line::try_parse_from(["x", "--fps", "30"]).unwrap().play.no_menu_override);
     }
 
     #[test]
