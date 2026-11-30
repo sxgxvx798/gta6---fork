@@ -1964,17 +1964,24 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// sets the most). 2^18 ran out in the title's bigger places (session
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
+/// Default dynamic slots on a 1,000,000-capped host (NVIDIA): 393,216 (trustno1 d7c2d8a7),
+/// leaving 606,783 title slots and preventing dropped draws during open-world streaming.
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
+
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let requested = *OVERRIDE.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
+            .and_then(|v| v.trim().parse::<u32>().ok())
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        let ceiling = PORTABLE_DYNAMIC_CAP.min(null.saturating_sub(DYNAMIC) & !1);
+        let want = requested.unwrap_or(PORTABLE_DYNAMIC_DEFAULT);
+        return (want & !1).clamp(DYNAMIC, ceiling.max(DYNAMIC));
     }
+    let most = requested.unwrap_or(DYNAMIC << 2);
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 

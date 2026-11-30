@@ -1768,7 +1768,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if !crate::pool::waits() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1870,27 +1872,78 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
+    static HARD_CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hard_cap = *HARD_CAP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BUDGET_HARD").is_none_or(|v| v != "0"));
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
-        return filled < limit;
+        if filled >= limit {
+            return false;
+        }
+        // Only bypass DXGI VRAM budget if explicitly requested via VICTORY_TEXTURE_BUDGET_HARD=0.
+        // By default, VICTORY_TEXTURE_BUDGET_MB acts as an upper ceiling ON TOP OF DXGI budget!
+        if !hard_cap {
+            return true;
+        }
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
     }
     match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
-        }
+        Some([budget, used, ..]) => weighed(budget, used) < room_line(budget),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// What [`room`] and [`let_go_idle`] weigh against `room_line(budget)`:
+/// card use minus free texture pool space + card buffer reserve + render target reserve.
+/// When the pool gate refuses new 64 MiB blocks, also accounts for free space inside blocks.
+#[cfg(windows)]
+fn weighed(budget: u64, used: u64) -> u64 {
+    let free = crate::pool::texture_room();
+    let by_use = used.saturating_sub(free) + crate::shadow::card_room_kept() + targets_room_kept(budget);
+    if crate::pool::gate() && !block_room(Some([budget, used, 0, 0])) {
+        by_use.max(blocks_full(room_line(budget), free))
+    } else {
+        by_use
+    }
+}
+
+#[cfg(any(windows, test))]
+fn blocks_full(line: u64, free: u64) -> u64 {
+    const BLOCK: u64 = 64 << 20;
+    line.saturating_add(BLOCK).saturating_sub(free)
+}
+
+/// Whether the card has room for a new 64 MiB texture pool block (`VICTORY_POOL_GATE=1`).
+#[cfg(windows)]
+pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
+    const BLOCK: u64 = 64 << 20;
+    let ok = match memory {
+        Some([budget, used, ..]) if budget > 0 => {
+            used.saturating_add(BLOCK)
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept(budget))
+                <= room_line(budget)
+        }
+        _ => true,
+    };
+    crate::pool::note_full(!ok);
+    ok
+}
+
+/// Whether a by-address arena (`len` bytes) fits on the card while leaving
+/// render target headroom (`fxceless 2eade68c`).
+#[cfg(windows)]
+pub(crate) fn by_address_room(budget: u64, used: u64, len: u64) -> bool {
+    by_address_fits(budget, used, len, targets_room_kept(budget))
+}
+
+#[cfg(any(windows, test))]
+fn by_address_fits(budget: u64, used: u64, len: u64, targets: u64) -> bool {
+    used.saturating_add(len).saturating_add(targets) < budget / 100 * 97
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -1920,16 +1973,33 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// (2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
+/// Render-target reserve scaled for 8 GB cards (anyxbox 0d63fa5c):
+/// 3,072 MiB at >= 10,000 MiB budget, minus half of what the budget lacks of 10,000 MiB
+/// (floor 512 MiB), unless explicitly set via `VICTORY_CARD_ROOM_FOR_TARGETS_MB`.
+#[cfg(any(windows, test))]
+fn targets_room_most(budget: Option<u64>, asked: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if let Some(mb) = asked {
+        return mb.min(8192) * MIB;
+    }
+    let base = 3072 * MIB;
+    let Some(budget) = budget.filter(|&b| b > 0) else {
+        return base;
+    };
+    let ref_budget = 10_000 * MIB;
+    base.saturating_sub(ref_budget.saturating_sub(budget) / 2).max(512 * MIB)
+}
+
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
+    let most = targets_room_most(Some(budget), asked);
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -1985,9 +2055,6 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
 pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
-    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
-        return None;
-    }
     let [budget, used, ..] = memory?;
     Some(
         [
@@ -1995,7 +2062,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            targets_room_kept(budget),
             room_line(budget),
         ]
         .map(|bytes| bytes >> 20),
@@ -2330,9 +2397,7 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            let used = weighed(budget, used);
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -2485,7 +2550,11 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
         (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
-            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
+            let low_vram = crate::host::host()
+                .and_then(|h| h.video_memory())
+                .is_some_and(|[budget, ..]| budget > 0 && budget <= (9u64 << 30));
+            let default_high = if low_vram { 82 } else { 85 };
+            let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(default_high).clamp(50, 97);
             let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
         })

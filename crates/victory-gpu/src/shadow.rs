@@ -99,6 +99,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// A copy by address ([`by_address`]) whose card side lies in local VRAM:
+    /// counted in [`BY_ADDRESS_CARD_BYTES`] until dropped.
+    by_address_card: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -263,6 +266,17 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Live bytes of by-address (BVH/memory) arenas placed in local VRAM (anyxbox d13ab9a9).
+static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn take_card_room(counter: &AtomicU64, len: u64, most: u64) -> bool {
+    if counter.fetch_add(len, Ordering::Relaxed) + len <= most {
+        return true;
+    }
+    counter.fetch_sub(len, Ordering::Relaxed);
+    false
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -3317,6 +3331,9 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            if self.by_address_card {
+                BY_ADDRESS_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            }
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -3894,6 +3911,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            by_address_card: false,
             place: None,
         }
     }
@@ -6315,32 +6333,33 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
     // [`card_limits`]): a card with 31 GiB was held to the 4 GiB a card with
     // 11 could spare, and what did not fit was traced through the bus.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         let budget = host.video_memory().map_or(0, |[budget, ..]| budget);
         mb.map_or((4096 << 20).max(budget / 4), |mb| mb << 20)
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len));
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room && take_card_room(&BY_ADDRESS_CARD_BYTES, len, most) {
+        let buf = host.uav_buffer(len);
+        if buf.is_none() {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        buf
     } else {
         None
     };
+    let placed_on_card = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => {
-            // Said, because nothing else tells of it and it is slow: from
-            // here on every step of every ray through this memory crosses
-            // the bus. (The first of them and every sixteenth after.)
             static SPILLED: AtomicU64 = AtomicU64::new(0);
             let n = SPILLED.fetch_add(1, Ordering::Relaxed);
             if n % 16 == 0 {
                 tracing::warn!(
                     start = format_args!("{start:#x}"),
                     mb = len >> 20,
-                    asked_so_far_mb = USED.load(Ordering::Relaxed) >> 20,
+                    live_card_mb = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed) >> 20,
                     most_mb = most >> 20,
                     card_has_room = room,
                     spilled = n + 1,
@@ -6358,6 +6377,7 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address_card = placed_on_card;
     shadow.changes_only.store(true, Ordering::Relaxed);
     if fresh && fresh_memory() {
         shadow.start_fresh();
