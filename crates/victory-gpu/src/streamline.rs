@@ -152,7 +152,10 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            // Enable Streamline present proxy by default whenever DLSS runs without
+            // DLSS FrameGen so presentCommon() runs every frame and Streamline's GC
+            // frees retired resources (opt-out via VICTORY_STREAMLINE_PRESENT=0).
+            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             reflex,
             rr: on("VICTORY_DLSS_RR"),
             fsr_framegen,
@@ -2061,7 +2064,17 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token.token, inputs.as_ptr(), inputs.len() as u32, list) };
     // The last call that reads the token has returned.
     drop(token);
-    if code != 0 {
+    // In NVIDIA Streamline commonInterface.cpp (`slEvaluateFeatureInternal`),
+    // code 39 (`Result::eWarnOutOfVRAM`) is ONLY returned AFTER DLSS evaluation
+    // succeeded (`res == Result::eOk`). Treat it as a warning, shed idle memory,
+    // and keep `output_written` intact rather than discarding the upscale.
+    if code == 39 {
+        let warns = crate::telemetry::SL_VRAM_WARNS.fetch_add(1, Relaxed) + 1;
+        if warns <= 3 || warns.is_power_of_two() || warns % 120 == 0 {
+            tracing::warn!(id, warns, "DLSS: slEvaluateFeature returned warning: out of VRAM (39); upscale recorded, reclaiming idle memory");
+        }
+        crate::host::emergency_reclaim(false, "Streamline slEvaluateFeature eWarnOutOfVRAM");
+    } else if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
@@ -2563,7 +2576,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         options.num_frames_to_generate = generated;
         FG_TIMES.store(generated + 1, Relaxed);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        // On <= 9 GiB VRAM budget cards (8 GB GPUs like RTX 5060), release DLSS-G
+        // buffers when Frame Generation is toggled off unless VICTORY_DLSSG_RETAIN=1.
+        let low_vram = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| budget > 0 && budget <= (9u64 << 30));
+        let retain = match std::env::var("VICTORY_DLSSG_RETAIN").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !low_vram,
+        };
+        options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         options.num_back_buffers = 2;
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];

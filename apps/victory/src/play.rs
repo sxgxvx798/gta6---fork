@@ -141,12 +141,18 @@ const KEPT: &[&str] = &[
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
 const RESOLUTIONS: [&str; 5] = ["1440", "1080to1440", "4k", "wide", "ultrawide"];
-const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
 /// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
 /// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
 /// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
 /// start, 0xc0000094, a division by zero in the title, 2026-11-28).
-const S_SIZES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
+const S_SIZES: [(&str, &str); 5] = [
+    ("1080", "dlaa"),
+    ("720", "quality"),
+    ("626", "balanced"),
+    ("540", "performance"),
+    ("360", "ultraperformance"),
+];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -195,6 +201,10 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Ignore saved F1 menu overrides (`victory-settings.txt`) for this launch so
+    /// launcher scripts and A/B benchmarks run with exact CLI flags.
+    #[arg(long)]
+    no_menu_override: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -357,10 +367,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if let Some(x) = framegen_x {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            // Frame generation takes 1.2 to 2.0 GB of VRAM (3X+ needs extra headroom
+            // on 8 GB GPUs): leave 24 % for 3X+, 20 % for 2X, 14 % when ready-off.
+            let room_pct = if !framegen {
+                "86"
+            } else if x >= 3 {
+                "76"
+            } else {
+                "80"
+            };
+            set("VICTORY_TEXTURE_ROOM_PERCENT", room_pct);
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -863,7 +879,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let menu = if o.no_menu_override {
+        Vec::new()
+    } else {
+        parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default())
+    };
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
@@ -1006,6 +1026,7 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            no_menu_override: false,
         }
     }
 
@@ -1128,7 +1149,7 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("76"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
