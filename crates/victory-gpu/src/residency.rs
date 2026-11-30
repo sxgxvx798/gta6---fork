@@ -124,16 +124,24 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     next_pressure_for(was, physical, commit, false)
 }
 
+#[cfg(test)]
 fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
+    next_pressure_with_shared(was, physical, commit, 0, tight)
+}
+
+fn next_pressure_with_shared(was: bool, physical: u64, commit: u64, shared_gpu: u64, tight: bool) -> bool {
     if tight {
         // On 16 GB Windows 11 with Memory Compression ON, `ullAvailPhys` normally
         // sits at 200-600 MiB during open-world play while Standby/Compressed RAM
-        // and the pagefile back 20+ GiB of free commit. Only enter soft pressure
-        // when commit drops <= 3 GiB or free physical pages are near-zero (<= 192 MiB).
+        // and the pagefile back 20+ GiB of free commit. Enter soft pressure when
+        // commit <= 3 GiB, free physical <= 192 MiB, OR DXGI Shared GPU Memory
+        // crosses 4 GiB (indicating VRAM-to-RAM spillover on an 8 GB GPU).
+        // Exit with generous hysteresis (commit >= 4.5 GiB, phys >= 384 MiB,
+        // shared GPU < 3.5 GiB) so idle pools trim cleanly without 1 Hz thrashing.
         if was {
-            physical < 384 * MIB || commit < 4608 * MIB
+            physical < 384 * MIB || commit < 4608 * MIB || shared_gpu >= 3584 * MIB
         } else {
-            physical <= 192 * MIB || commit <= 3 * GIB
+            physical <= 192 * MIB || commit <= 3 * GIB || shared_gpu >= 4096 * MIB
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -146,11 +154,14 @@ fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let shared_gpu = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or(0, |m| m[3]);
     AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
     AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure_for(was, physical, commit, tight_host_ram());
+    let pressure = next_pressure_with_shared(was, physical, commit, shared_gpu, tight_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -159,6 +170,7 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                shared_gpu_mib = shared_gpu >> 20,
                 tight_ram = tight_host_ram(),
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
@@ -167,7 +179,12 @@ pub(crate) fn refresh() {
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+            tracing::info!(
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                shared_gpu_mib = shared_gpu >> 20,
+                "host memory pressure cleared"
+            );
         }
     }
 }
@@ -245,6 +262,12 @@ mod tests {
         assert!(next_pressure_for(false, 180 * MIB, 20 * GIB, true));
         assert!(next_pressure_for(true, 300 * MIB, 20 * GIB, true));
         assert!(!next_pressure_for(true, 400 * MIB, 20 * GIB, true));
+        // Shared GPU memory spillover hysteresis on 16 GB + 8 GB VRAM:
+        // enters at >= 4096 MiB shared GPU use, exits below 3584 MiB.
+        assert!(!next_pressure_with_shared(false, 600 * MIB, 15 * GIB, 3900 * MIB, true));
+        assert!(next_pressure_with_shared(false, 600 * MIB, 15 * GIB, 4200 * MIB, true));
+        assert!(next_pressure_with_shared(true, 600 * MIB, 15 * GIB, 3700 * MIB, true));
+        assert!(!next_pressure_with_shared(true, 600 * MIB, 15 * GIB, 3400 * MIB, true));
     }
 
     #[test]

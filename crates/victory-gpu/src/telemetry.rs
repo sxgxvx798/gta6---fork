@@ -178,18 +178,22 @@ pub(crate) fn record(w: FrameWindow) {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
         let n = STALL_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 10 || n.is_multiple_of(15) {
-            let cause = if page_faults_s >= 10_000 {
-                "paging/page_faults"
-            } else if w.gpu_wait_ms >= 20.0 {
+            // Note: `page_faults_s` from PROCESS_MEMORY_COUNTERS_EX counts BOTH
+            // soft faults (write-watch / guard faults) and hard faults; check
+            // measured CPU/GPU stages first so normal guard-fault traffic is
+            // not misattributed as disk paging.
+            let cause = if w.gpu_wait_ms >= 20.0 {
                 "gpu_fence_wait"
+            } else if w.copy_ms >= 20.0 {
+                "buffer_copy"
+            } else if w.cpu_submit_ms >= 30.0 {
+                "cpu_submit"
             } else if w.tex_ms >= 15.0 {
                 "texture_upload"
-            } else if w.cpu_submit_ms >= 25.0 {
-                "cpu_submit"
-            } else if w.copy_ms >= 15.0 {
-                "buffer_copy"
             } else if w.readback_ms >= 15.0 {
                 "gpu_readback"
+            } else if page_faults_s >= 100_000 {
+                "page_fault_storm_soft_or_hard"
             } else {
                 "title_or_streamline"
             };
