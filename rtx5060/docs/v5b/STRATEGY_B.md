@@ -108,6 +108,7 @@ cargo build --release --bin victory
 Разбор CPU submit, readback и windows_mapped (B.8), профиль `PLAY_B_EXPERIMENTAL_CPU.cmd` и новые колонки CSV: [B8_CPU_AND_READBACK_AUDIT.md](B8_CPU_AND_READBACK_AUDIT.md).
 Разбор прогона B.7 (VRAM над бюджетом, белые текстуры, sysmem-копии), профиль `PLAY_B_EXPERIMENTAL_VRAM.cmd` и колонки B.9: [B9_VRAM_EVICTION_SYSMEM.md](B9_VRAM_EVICTION_SYSMEM.md).
 Разбор прогона B.9 (окна памяти игры в BAR и в RAM, вытеснения правила карты, POOL_SMALL), профиль `PLAY_B_EXPERIMENTAL_B10.cmd` и колонки B.10: [B10_WINDOWS_SWEEP_SYSMEM.md](B10_WINDOWS_SWEEP_SYSMEM.md).
+Разбор прогона B.10 (белый Джейсон: отпускание текстур между перезаписью слотов; неправильные цвета; RAM), аудит 40 форков, профиль `PLAY_B_EXPERIMENTAL_B11.cmd`: [B11_CROSS_FORK_AUDIT_AND_TEXTURE_FIX.md](B11_CROSS_FORK_AUDIT_AND_TEXTURE_FIX.md).
 
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под

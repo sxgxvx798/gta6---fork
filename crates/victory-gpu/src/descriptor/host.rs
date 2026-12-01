@@ -6044,6 +6044,19 @@ impl HostHeap {
         };
         let mut already_tabled = false;
         if shown != key {
+            // B.11 (`VICTORY_SWEEP_HELD_GRACE_S`, after upstream PR #3475): the texture the slot
+            // showed and the one it is written with are in use now. A title moving a view to
+            // another slot lets go of it here, and the slot it goes to is made later; a sweep in
+            // between found its copy idle since this slot was made (uses by index stamp nothing)
+            // and let it go.
+            if !self.sampler && crate::resource::held_noting() {
+                if shown != 0
+                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                {
+                    note_named(&old, false);
+                }
+                note_named(&view, true);
+            }
             let frame = crate::frame::current();
             if tabled_read {
                 self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
@@ -7562,6 +7575,23 @@ impl Kin {
     }
 }
 
+/// A title slot was written with `view` (`live`: the record just read, its resource alive), or
+/// away from it: the texture it shows is noted as in use (`crate::resource::placed_named`,
+/// `texture_named`; B.11). A placed view's texture is looked up only, never made; a resource
+/// object is named only from a live record.
+fn note_named(view: &View, live: bool) {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::placed_named(address, resource);
+        }
+        View::Shader(resource, _) | View::Unordered(resource, _, _) if live => {
+            crate::resource::texture_named(*resource as crate::object::This);
+        }
+        _ => {}
+    }
+}
+
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
     if same_placed_texture(old, new) {
@@ -7630,7 +7660,28 @@ fn keep_checked() -> bool {
 /// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots
 /// whose memories began and ended alike (kept), `[1]` moved slots whose
 /// memories differed or were unreadable (shown neutral).
-static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) static CHECKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_KEEP_SIZED=0` (RTX 5060 low-memory fork, B.11; unset: kept, as before): a slot
+/// rewritten with a view of a texture of the same format and shape in another size
+/// ([`Kin::Sized`]) does not go on showing the one it showed while the new one waits; it shows
+/// the gray stand-in, or the new one's small levels (`VICTORY_SMALL_WHEN_FULL`). [`kin`] calls
+/// two textures `Sized` by their format, their first word and the ratio of width to height alone:
+/// any other square BC texture of a road, a wall or a car is `Sized` to a square BC texture, and
+/// `VICTORY_KEEP_SHOWN=checked` checks the bytes of `Moved` ones only. While the card has no room
+/// for new textures (`resource::room`; B.10 run 054759: no room ~2 times a frame from the second
+/// minute on, B.9 almost never) such a slot showed another surface's texture until the new one
+/// came: on the move, many at once.
+fn keep_sized() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_KEEP_SIZED").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("slots rewritten with a texture of another size show the stand-in meanwhile, not the old texture (VICTORY_KEEP_SIZED=0)");
+        }
+        on
+    })
+}
 
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
 /// runs ([`keep_shown`], [`keep_checked`]).
@@ -7642,6 +7693,8 @@ fn kept_meanwhile(old: &View, new: &View) -> bool {
             CHECKED[usize::from(!same)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             same
         }
+        // B.11 (`VICTORY_KEEP_SIZED=0`): another size is not proof of the same texture.
+        Kin::Sized if !keep_sized() => false,
         kin => kin.kept(keep_shown()),
     }
 }
@@ -7678,7 +7731,7 @@ fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) 
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
 /// them that kept what they showed.
-static REWRITTEN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub(crate) static REWRITTEN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 fn rewritten(kin: Kin, kept: bool) {
     use std::sync::atomic::Ordering::Relaxed;

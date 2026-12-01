@@ -23,6 +23,9 @@ rem   set V5B_DIAG=b10floor  STABLE + SWEEP_IDLE_FLOOR_MS=8000 (V5B_B10=3).
 rem   set V5B_DIAG=b10grow   STABLE + WINDOW_GROW=1 (V5B_B10=2).
 rem   set V5B_DIAG=b10       STABLE + both + SLOT_EVICT_SAMPLED_KEEP=1, no
 rem                          POOL_SMALL (PLAY_B_EXPERIMENTAL_B10's default).
+rem   set V5B_DIAG=b11       STABLE + B.10 + B.11 (V5B_B11=1) + B.8 CPU set:
+rem                          PLAY_B_EXPERIMENTAL_B11's default.
+rem   set V5B_DIAG=b11nogrow b11 without WINDOW_GROW (the wrong-colours A/B).
 rem   set V5B_DIAG=vanilla   the base without the fork's fixes.
 rem   set V5B_DIAG_FG=3      before running: FG 3X instead of 2X.
 rem ============================================================================
@@ -41,6 +44,8 @@ if /i "%V5B_DIAG%"=="b9" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_
 if /i "%V5B_DIAG%"=="b10floor" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
 if /i "%V5B_DIAG%"=="b10grow" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_WINDOW_GROW=1"
 if /i "%V5B_DIAG%"=="b10" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_WINDOW_GROW=1 --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
+if /i "%V5B_DIAG%"=="b11" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_WINDOW_GROW=1 --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000 --set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_SWEEP_CAPPED=1 --set VICTORY_KEEP_SIZED=0 --set VICTORY_ROOM_HEADROOM_MB=512 --set VICTORY_TEXTURE_SOFT_MB=3072 --set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1"
+if /i "%V5B_DIAG%"=="b11nogrow" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000 --set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_SWEEP_CAPPED=1 --set VICTORY_KEEP_SIZED=0 --set VICTORY_ROOM_HEADROOM_MB=512 --set VICTORY_TEXTURE_SOFT_MB=3072 --set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1"
 if /i "%V5B_DIAG%"=="vanilla" set "DIAG_EXTRA="
 set "INT_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_internal.csv"
 set "MON_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_monitor.csv"

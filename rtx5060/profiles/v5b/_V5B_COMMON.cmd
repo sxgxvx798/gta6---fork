@@ -218,6 +218,34 @@ if "%V5B_B10%"=="1" set "V5B_B10_SET=--set VICTORY_WINDOW_GROW=1 --set VICTORY_S
 if "%V5B_B10%"=="2" set "V5B_B10_SET=--set VICTORY_WINDOW_GROW=1"
 if "%V5B_B10%"=="3" set "V5B_B10_SET=--set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
 
+rem B.11 (EXPERIMENTAL, empty unless V5B_B11 is set before a launcher: STABLE
+rem and DIAGNOSTIC's default mode do not change; none of these is in the
+rem shader cache key). Run 20261201-054759 (B.10): 134,244 textures let go
+rem by the idle sweep's card rule (10.4 GB) with the card 347 MB under its
+rem budget, 46,258 made again, the player white by turns, wrong colours on
+rem the move. See docs/v5b/B11_CROSS_FORK_AUDIT_AND_TEXTURE_FIX.md.
+rem   V5B_B11=1  all of B.11:
+rem              SWEEP_HELD_GRACE_S=10  a texture a slot or list held in the
+rem                    last 10 s, or a slot write named, is not let go (the
+rem                    title moves views between slots; uses by index stamp
+rem                    nothing) - upstream PR #3475.
+rem              SWEEP_CAPPED=1  the card rule goes only as far as textures
+rem                    idle 30 s can take it, pauses 60 s when 3 %% of what it
+rem                    let go comes back within 10 s, keeps returned ones 5 min
+rem                    (30 min if back within 10 s) - upstream PR #3475.
+rem              KEEP_SIZED=0  a slot rewritten with a texture of another
+rem                    size shows the stand-in or small levels meanwhile, not
+rem                    the old texture (which may be another surface's).
+rem              ROOM_HEADROOM_MB=512 + TEXTURE_SOFT_MB=3072  texture line at
+rem                    budget - 512 MB (6.4 GB of 6.95), not 80 %% (5.56 GB);
+rem                    the 256 MB real-budget guard stays.
+rem   V5B_B11=2  1 without the line change (ROOM_HEADROOM_MB, SOFT_MB).
+rem   V5B_B11=3  HELD_GRACE + KEEP_SIZED alone (no capped rule, no line).
+set "V5B_B11_SET="
+if "%V5B_B11%"=="1" set "V5B_B11_SET=--set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_SWEEP_CAPPED=1 --set VICTORY_KEEP_SIZED=0 --set VICTORY_ROOM_HEADROOM_MB=512 --set VICTORY_TEXTURE_SOFT_MB=3072"
+if "%V5B_B11%"=="2" set "V5B_B11_SET=--set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_SWEEP_CAPPED=1 --set VICTORY_KEEP_SIZED=0"
+if "%V5B_B11%"=="3" set "V5B_B11_SET=--set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_KEEP_SIZED=0"
+
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%I"

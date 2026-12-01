@@ -26,7 +26,11 @@
 //! rule let go (`b_evict_sweep`, `b_evict_sweep_mb`, since the start) and the
 //! windows of title memory outside buffers alive (`b_windows_n`,
 //! `b_windows_mb`, `b_windows_asked_mb`) with those a longer one took the
-//! place of (`b_windows_grown`, `VICTORY_WINDOW_GROW=1`).
+//! place of (`b_windows_grown`, `VICTORY_WINDOW_GROW=1`). B.11 adds the texture line
+//! (`b_room_line_mb`), what the idle sweep kept as held lately, the capped card rule's counts
+//! (`b_card_*`), slots rewritten with a texture of another size and those that kept what they
+//! showed (`b_rewrite_*`, `b_checked_neutral`), and slots growing windows made again
+//! (`b_grow_*`), counts since the start.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -94,11 +98,13 @@ b_evict_slot,b_evict_streamed,b_evict_slot_back,b_evict_slot_back_fast,b_slot_sa
 b_sys_budget_mb,b_sys_cap_mb,b_sys_not_eligible_mb,b_sys_view_copy_mb,b_sys_other_mb,\
 b_direct_not_open_mb,b_direct_cap_mb,b_direct_host_mb,\
 b_noopen_view_run_mb,b_noopen_unmapped_mb,b_noopen_scattered_mb,b_noopen_holes_mb,\
-b_evict_sweep,b_evict_sweep_mb,b_windows_n,b_windows_mb,b_windows_asked_mb,b_windows_grown\n";
+b_evict_sweep,b_evict_sweep_mb,b_windows_n,b_windows_mb,b_windows_asked_mb,b_windows_grown,\
+b_room_line_mb,b_sweep_held_kept,b_card_let_go,b_card_back_10s,b_card_paused,b_card_unreachable,b_card_protected,\
+b_rewrite_sized,b_rewrite_kept,b_checked_neutral,b_grow_heap_remade,b_grow_table_remade\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 118;
+const COLUMNS: usize = 130;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -242,6 +248,24 @@ pub(crate) fn record(w: FrameWindow) {
     // memory outside buffers alive (BAR or system memory alike).
     let [evict_sweep, evict_sweep_bytes] = crate::resource::SWEEP_GONE.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [windows_n, windows_bytes, windows_asked, windows_grown] = crate::shadow::window_parts();
+    // B.11: the texture line now (`VICTORY_ROOM_HEADROOM_MB`), what the idle sweep kept as held
+    // lately, the card rule's counts (`VICTORY_SWEEP_CAPPED`), slots rewritten with another
+    // texture (`VICTORY_KEEP_SHOWN`, `VICTORY_KEEP_SIZED`) and the slots growing windows made
+    // again (`VICTORY_WINDOW_GROW`). Counts since the start.
+    let room_line_mb = if vram_budget_mb == 0 { 0 } else { crate::resource::room_line(vram_budget_mb * MIB) / MIB };
+    let held_kept = crate::resource::HELD_KEPT.load(Ordering::Relaxed);
+    let capped = [
+        crate::resource::C_LET_GO,
+        crate::resource::C_BACK,
+        crate::resource::C_PAUSED,
+        crate::resource::C_UNREACHABLE,
+        crate::resource::C_PROTECTED,
+    ]
+    .map(|i| crate::resource::CAPPED[i].load(Ordering::Relaxed));
+    let rewrite_sized = crate::descriptor::host::REWRITTEN[1].load(Ordering::Relaxed);
+    let rewrite_kept = crate::descriptor::host::REWRITTEN[4].load(Ordering::Relaxed);
+    let checked_neutral = crate::descriptor::host::CHECKED[1].load(Ordering::Relaxed);
+    let [grow_heap, grow_table] = [1, 2].map(|i| crate::shadow::GROWN[i].load(Ordering::Relaxed));
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -296,7 +320,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-         {},{},{},{},{},{}",
+         {},{},{},{},{},{},\
+         {},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -400,6 +425,18 @@ pub(crate) fn record(w: FrameWindow) {
         windows_bytes / MIB,
         windows_asked / MIB,
         windows_grown,
+        room_line_mb,
+        held_kept,
+        capped[0],
+        capped[1],
+        capped[2],
+        capped[3],
+        capped[4],
+        rewrite_sized,
+        rewrite_kept,
+        checked_neutral,
+        grow_heap,
+        grow_table,
     );
     let _ = state.writer.flush();
 }
@@ -429,5 +466,7 @@ mod tests {
         assert_eq!(names[111], "b_noopen_holes_mb");
         assert_eq!(names[112], "b_evict_sweep");
         assert_eq!(names[117], "b_windows_grown");
+        assert_eq!(names[118], "b_room_line_mb");
+        assert_eq!(names[129], "b_grow_table_remade");
     }
 }
