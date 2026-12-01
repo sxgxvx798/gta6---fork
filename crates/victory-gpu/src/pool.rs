@@ -55,7 +55,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // B.19 (`VICTORY_POOL_MAX_BLOCKS_MB`): under the sweep's pressure one empty block at most.
     let texture_limit = capped_spares(texture_limit, max_blocks_bytes() != 0 && crate::resource::sweep_pressured());
     SPARES.store(texture_limit, Ordering::Relaxed);
-    if room_usable() {
+    if room_usable() || crate::resource::room_in_blocks_on() {
         count_usable();
     }
     let critical = crate::residency::critical_commit();
@@ -141,6 +141,10 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// committed, at its own size).
 static TEXTURE_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static GROW_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// B.21, since the start: blocks not made while the room was the blocks' alone
+/// (`crate::resource::blocks_only`, `VICTORY_ROOM_IN_BLOCKS`).
+pub(crate) static GROW_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// For the telemetry CSV (B.19): [`TEXTURE_FREED`] (blocks, MiB) and [`GROW_REFUSED`].
 pub(crate) fn b19_counts() -> [u64; 3] {
@@ -867,6 +871,13 @@ pub(crate) fn usable_mb() -> u64 {
     USABLE.load(Ordering::Relaxed) >> 20
 }
 
+/// B.21 (`VICTORY_ROOM_IN_BLOCKS`): what a piece can take in the texture blocks now: [`USABLE`] at
+/// the last count, no more than what lies free in them now (pieces taken since).
+pub(crate) fn usable_now() -> u64 {
+    let free = lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes;
+    USABLE.load(Ordering::Relaxed).min(free)
+}
+
 /// [`USABLE`] now, each texture pool under its lock once.
 fn count_usable() {
     let of = |p: &Pool<ID3D12Heap>| -> u64 {
@@ -1473,6 +1484,12 @@ pub(crate) unsafe fn texture(
         let cap = max_blocks_bytes();
         if cap != 0 && grow_refused(texture_block_bytes(), cap, crate::resource::sweep_pressured()) {
             GROW_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return BlockGrowth::Deferred;
+        }
+        // B.21 (`VICTORY_ROOM_IN_BLOCKS=1`): while the texture line says no, the room is the free
+        // part of the blocks already made: no block more (the texture is made at its own size).
+        if crate::resource::blocks_only() {
+            GROW_HELD.fetch_add(1, Ordering::Relaxed);
             return BlockGrowth::Deferred;
         }
         let desc = D3D12_HEAP_DESC {

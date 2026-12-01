@@ -705,6 +705,36 @@ if defined V5B_ROOM_USABLE set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_POOL_ROOM_
 if defined V5B_STARVED_MB set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SWEEP_STARVED_MB=%V5B_STARVED_MB%"
 if defined V5B_DRAIN set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SWEEP_DRAIN=%V5B_DRAIN%"
 if defined V5B_PRESSURE_FLOOR_S set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SWEEP_PRESSURE_FLOOR_S=%V5B_PRESSURE_FLOOR_S%"
+rem B.21 (EXPERIMENTAL, empty unless V5B_B21 is set before a launcher: STABLE,
+rem B.11-B.20 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B21_ROOM_IN_BLOCKS.md.
+rem   V5B_B21=all  PLAY_B_EXPERIMENTAL_B21.cmd's set, on B.20's (V5B_B20=all):
+rem              ROOM_IN_BLOCKS=1 (the texture queue takes the free part of the
+rem              texture blocks already made while the card is 256 MB under its
+rem              budget, whatever the line says; no new block meanwhile),
+rem              WINDOWS_BAR_MB=256 + ROOM_HEADROOM_MB=768 (the B.20 run
+rem              220717 "bar256_hr768": 6,640 of 6,945 MB, 556 MB free in the
+rem              blocks that the line kept from the textures).
+rem   V5B_B21=1    ROOM_IN_BLOCKS=1 alone (on whatever the other V5B_B* say).
+rem   V5B_B21=none nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B21_AB (last on
+rem the command line, so these win):
+rem   V5B_ROOM_IN_BLOCKS=0    B.20's room (the line alone).
+rem   V5B_ROOM_IN_BLOCKS=2    and the sweep's card rule weighs the blocks too.
+rem   V5B_WINDOWS_BAR_MB=512  more CPU-mapped windows (speed; 0: the base's).
+rem   V5B_HEADROOM=1024       another texture line (budget less this).
+rem   V5B_KEEP_SHOWN=0        a slot rewritten with a larger texture shows the
+rem                           gray stand-in, not the smaller one magnified,
+rem                           until the upload (pixel squares A/B).
+set "V5B_B21_ALL=--set VICTORY_ROOM_IN_BLOCKS=1 --set VICTORY_WINDOWS_BAR_MB=256 --set VICTORY_ROOM_HEADROOM_MB=768"
+set "V5B_B21_SET="
+if "%V5B_B21%"=="all" set "V5B_B21_SET=%V5B_B21_ALL%"
+if "%V5B_B21%"=="1" set "V5B_B21_SET=--set VICTORY_ROOM_IN_BLOCKS=1"
+set "V5B_B21_AB="
+if defined V5B_ROOM_IN_BLOCKS set "V5B_B21_AB=%V5B_B21_AB% --set VICTORY_ROOM_IN_BLOCKS=%V5B_ROOM_IN_BLOCKS%"
+if defined V5B_WINDOWS_BAR_MB set "V5B_B21_AB=%V5B_B21_AB% --set VICTORY_WINDOWS_BAR_MB=%V5B_WINDOWS_BAR_MB%"
+if defined V5B_HEADROOM set "V5B_B21_AB=%V5B_B21_AB% --set VICTORY_ROOM_HEADROOM_MB=%V5B_HEADROOM%"
+if defined V5B_KEEP_SHOWN set "V5B_B21_AB=%V5B_B21_AB% --set VICTORY_KEEP_SHOWN=%V5B_KEEP_SHOWN%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

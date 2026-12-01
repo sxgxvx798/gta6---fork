@@ -5285,7 +5285,10 @@ impl State {
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if first_upload || (room && since_asked >= 32 << 20) {
+            // B.21 (`VICTORY_ROOM_IN_BLOCKS`): room in the blocks alone is asked again every
+            // 16 MiB, so that textures made beside them keep the card under its budget.
+            let ask_every: u64 = if crate::resource::blocks_only() { 16 << 20 } else { 32 << 20 };
+            if first_upload || (room && since_asked >= ask_every) {
                 since_asked = 0;
                 // The next first-upload check and its window use this same budget sample.
                 (memory, room) = rest(6, || {

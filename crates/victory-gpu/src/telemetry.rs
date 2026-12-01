@@ -127,11 +127,12 @@ b_null_buffer,b_null_texture,b_null_other,b_clear_more,b_clear_masks,\
 b_win_cells_marked,b_null_tex_ms,b_null_tex_nodim,b_null_tex_otherdim,b_null_tex_nostandin,b_null_uav,b_null_tex_fixed,\
 b_pool_blocks_freed,b_pool_blocks_freed_mb,b_pool_grow_refused,b_drain_small_gone,b_drain_small_kept,\
 b_texpass_prep_ms,b_texpass_other_ms,\
-b_pool_starved,b_starved_small_gone,b_pool_usable_mb\n";
+b_pool_starved,b_starved_small_gone,b_pool_usable_mb,\
+b_room_by_blocks,b_pool_grow_held,b_held_grown,b_view_coarser\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 282;
+const COLUMNS: usize = 286;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -467,6 +468,14 @@ pub(crate) fn record(w: FrameWindow) {
     // (`VICTORY_POOL_ROOM_USABLE`), MB now.
     let starved = crate::resource::STARVED.each_ref().map(|n| n.load(Ordering::Relaxed));
     let pool_usable = crate::pool::usable_mb();
+    // B.21, since the start: askings of the texture room answered by the blocks alone
+    // (`VICTORY_ROOM_IN_BLOCKS`), blocks not made for it; host copies made again with finer levels
+    // a view asked for (`resource::want_level`), and slot views shown from a coarser level than
+    // they ask (magnified until then).
+    let room_by_blocks = crate::resource::ROOM_BLOCKS.load(Ordering::Relaxed);
+    let grow_held = crate::pool::GROW_HELD.load(Ordering::Relaxed);
+    let held_grown = crate::resource::HELD[2].load(Ordering::Relaxed);
+    let view_coarser = crate::descriptor::host::VIEW_COARSER.load(Ordering::Relaxed);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -532,7 +541,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{},{},{},\
+         {},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -800,6 +810,10 @@ pub(crate) fn record(w: FrameWindow) {
         starved[0],
         starved[1],
         pool_usable,
+        room_by_blocks,
+        grow_held,
+        held_grown,
+        view_coarser,
     );
     let _ = state.writer.flush();
 }
@@ -877,5 +891,7 @@ mod tests {
         assert_eq!(names[278], "b_texpass_other_ms");
         assert_eq!(names[279], "b_pool_starved");
         assert_eq!(names[281], "b_pool_usable_mb");
+        assert_eq!(names[282], "b_room_by_blocks");
+        assert_eq!(names[285], "b_view_coarser");
     }
 }

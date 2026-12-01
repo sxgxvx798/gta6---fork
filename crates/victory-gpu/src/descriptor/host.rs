@@ -7931,6 +7931,10 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, levels: u32)
     let levels = levels.max(1);
     let shift = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
         let lost = base.saturating_sub(*most);
+        // B.21: the slot shows a coarser level than its view asks (magnified: squares).
+        if lost > 0 {
+            VIEW_COARSER.fetch_add(1, Ordering::Relaxed);
+        }
         *most = most.saturating_sub(base).min(levels - 1);
         if *mips != u32::MAX {
             *mips = mips.saturating_sub(lost).max(1).min(levels - *most);
@@ -7985,6 +7989,11 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, levels: u32)
         }
     }
 }
+
+/// B.21, since the start: slot views of a host copy begun at a later level than the view's first
+/// ([`from_base`]): the slot shows the copy's first level in place of finer ones, magnified (until
+/// the copy is made again with them: `crate::resource::want_level`, `grow_small`).
+pub(crate) static VIEW_COARSER: AtomicU64 = AtomicU64::new(0);
 
 /// B.15: views of a host copy begun at a later level ([`from_base`]) of another dimension than
 /// 2D or a 2D array (cubes, 3D, 1D), since the start: before B.15 their levels were not shifted.

@@ -2557,6 +2557,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
+        BLOCKS_ONLY.store(false, Relaxed);
         return true;
     }
     match memory {
@@ -2593,13 +2594,142 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
                         "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
                     );
                 }
-                return room_allowed(credited, budget, used, on);
+                BLOCKS_ONLY.store(false, Relaxed);
+                return room_answer(credited, on, false, 0, used, budget).0;
             }
-            credited
+            // B.21 (`VICTORY_ROOM_IN_BLOCKS=1`): the line says no, but texture blocks already made
+            // have room a piece can take, and the card's use is under its budget less the margin.
+            let in_blocks = !credited && room_in_blocks_on();
+            let usable = if in_blocks { crate::pool::usable_now() } else { 0 };
+            let (room, by_blocks) = room_answer(credited, false, in_blocks, usable, used, budget);
+            BLOCKS_ONLY.store(in_blocks, Relaxed);
+            if by_blocks {
+                let n = ROOM_BLOCKS.fetch_add(1, Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        usable_in_blocks_mb = usable >> 20,
+                        line_mb = line >> 20,
+                        weighed_mb = queue_use(memory, used) >> 20,
+                        "room for textures in the texture blocks already made: the line says no, the card is under its budget less 256 MB (VICTORY_ROOM_IN_BLOCKS)"
+                    );
+                }
+            }
+            room
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// `VICTORY_ROOM_IN_BLOCKS=1` (B.21; off unless set): [`room`] says yes when its line says no while
+/// the texture blocks already made have at least [`IN_BLOCKS_LEAST`] that a piece can take
+/// (`crate::pool::usable_now`: empty blocks, free ranges of 2 MiB and more) and the card's use as
+/// the system counts it is under its budget less [`REAL_MARGIN`] ([`room_in_blocks`]). While the
+/// line says no, the blocks make no new block ([`blocks_only`]: a texture that fits no free range
+/// is made on its own, at its own size). With `=2` the idle sweep's card rule also weighs the card
+/// as this room does: it takes only what brings the blocks back to [`IN_BLOCKS_AIM`] free
+/// ([`blocks_card_rule`]), not what brings the card's use less the blocks' free part under the line.
+/// The card past its budget less the margin, all is as before.
+///
+/// Why (B.20 run 20261201-220717, 4.5 min): 6,640 MB in use of a 6,945 MB budget (305 MB under it)
+/// and 556 MB a piece could take in the blocks, yet no room: the line (budget less
+/// `VICTORY_ROOM_HEADROOM_MB` 768, less the face headroom 256: 5,921 MB) stood under the card's use
+/// less the blocks' free part (6,084 MB). The sweep under pressure let 48 copies a second go, their
+/// pieces stayed free in the blocks, nothing new came in: 1.74 GB of textures against V5's 2.6-2.7
+/// GB, 8,412 slots a second waiting with the gray stand-in against V5's 2,867.
+#[cfg(windows)]
+pub(crate) fn room_in_blocks_on() -> bool {
+    room_in_blocks_mode() != 0
+}
+
+/// `VICTORY_ROOM_IN_BLOCKS`: 0 (unset, or anything else), 1, or 2 ([`room_in_blocks_on`] and the
+/// card rule of [`blocks_card_rule`]).
+#[cfg(windows)]
+fn room_in_blocks_mode() -> u8 {
+    static S: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_ROOM_IN_BLOCKS").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(mode, "room for textures in the texture blocks already made (VICTORY_ROOM_IN_BLOCKS)");
+        }
+        mode
+    })
+}
+
+/// The least a piece can take in the texture blocks for [`room_in_blocks`].
+#[cfg(any(windows, test))]
+const IN_BLOCKS_LEAST: u64 = 64 << 20;
+
+/// What the card rule brings the blocks' free part back to under [`room_in_blocks_on`].
+#[cfg(any(windows, test))]
+const IN_BLOCKS_AIM: u64 = 128 << 20;
+
+/// Whether the blocks have room ([`room_in_blocks_on`]): `usable` bytes a piece can take, `used`
+/// bytes of the card in use of `budget`.
+#[cfg(any(windows, test))]
+fn room_in_blocks(usable: u64, used: u64, budget: u64) -> bool {
+    usable >= IN_BLOCKS_LEAST && used < budget.saturating_sub(REAL_MARGIN)
+}
+
+/// [`room`]'s answer past its floor, `(room, by the blocks)`: the line's (`credited`), refused by
+/// the real guard (`VICTORY_ROOM_REAL`, `guard_on`) within [`REAL_MARGIN`] of the budget; else
+/// [`room_decision`].
+#[cfg(any(windows, test))]
+fn room_answer(credited: bool, guard_on: bool, in_blocks: bool, usable: u64, used: u64, budget: u64) -> (bool, bool) {
+    if real_budget_blocks(credited, budget, used) {
+        return (room_allowed(credited, budget, used, guard_on), false);
+    }
+    room_decision(credited, in_blocks, usable, used, budget)
+}
+
+/// [`room`]'s answer past the floor and the real guard: the line's (`credited`), else, with
+/// [`room_in_blocks_on`] (`in_blocks`), the blocks'; and whether it was the blocks'.
+#[cfg(any(windows, test))]
+fn room_decision(credited: bool, in_blocks: bool, usable: u64, used: u64, budget: u64) -> (bool, bool) {
+    if credited {
+        return (true, false);
+    }
+    let by_blocks = in_blocks && room_in_blocks(usable, used, budget);
+    (by_blocks, by_blocks)
+}
+
+/// The idle sweep's card rule `(idle_ms, most)` under [`room_in_blocks_on`]: the line's (`rule`)
+/// when the card's use is within [`REAL_MARGIN`] of its budget; else nothing while the blocks have
+/// room ([`IN_BLOCKS_LEAST`]), and only what brings them back to [`IN_BLOCKS_AIM`] free when they
+/// have less. Never takes more, or sooner, than the line's rule.
+#[cfg(any(windows, test))]
+fn blocks_card_rule(budget: u64, used: u64, usable: u64, rule: (u64, u64)) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 5_000;
+    if used >= budget.saturating_sub(REAL_MARGIN) {
+        return rule;
+    }
+    if usable >= IN_BLOCKS_LEAST {
+        return (rule.0.max(KEPT_MS), rule.1);
+    }
+    (rule.0.max(IDLE_MS), rule.1.min(IN_BLOCKS_AIM - usable))
+}
+
+/// Whether the texture blocks make no new block now: [`room_in_blocks_on`] and the line said no at
+/// the last [`room`] (`crate::pool`, the growth of a texture pool).
+#[cfg(windows)]
+static BLOCKS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn blocks_only() -> bool {
+    BLOCKS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// B.21, since the start: askings of [`room`] that found room in the blocks alone
+/// ([`room_in_blocks_on`]).
+#[cfg(windows)]
+pub(crate) static ROOM_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The card's memory in use as the texture queue counts it ([`room`]) and
 /// slot eviction with it ([`slot_evict`]): `used` as the system says, less
@@ -3598,11 +3728,19 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
+            let real = used;
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            crate::host::vram_keep_below(budget, used, line)
+            let rule = crate::host::vram_keep_below(budget, used, line);
+            // B.21 (`VICTORY_ROOM_IN_BLOCKS=2`): as `room` weighs it, by the blocks and the
+            // card's real use (`real`, before the subtraction above).
+            if room_in_blocks_mode() == 2 {
+                blocks_card_rule(budget, real, crate::pool::usable_now(), rule)
+            } else {
+                rule
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -10946,6 +11084,223 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(b19.worst_vram_over > 300, "B.19's room counted holes as room: {} MB", b19.worst_vram_over);
     }
 
+    /// B.21: the texture room by the blocks (`VICTORY_ROOM_IN_BLOCKS`) against B.20's line, in a
+    /// model of the B.20 run 220717 (budget 6,945 MB, 3,760 MB of the card not the pool's, a line
+    /// at the budget less 768 + 256 MB): the textures fill the blocks the sweep empties, the card
+    /// stays at its budget less 200 MB or under, more of the textures asked for are in.
+    #[test]
+    #[cfg(windows)]
+    fn room_in_blocks_simulation_fills_the_pool_under_the_budget() {
+        use super::{
+            PressureIn, blocks_card_rule, counted_use, pressure_rule, room_answer, sweep_idle_floor, sweep_pressure_next,
+        };
+        #[derive(Clone, Copy, Default)]
+        struct Tex {
+            size: u64,
+            at: Option<usize>,
+            committed: bool,
+            used: u64,
+            hot: bool,
+        }
+        struct Outcome {
+            worst_used: u64,
+            waits: u64,
+            served: u64,
+            asked: u64,
+            hot_let_go: u64,
+            mean_in_mb: u64,
+            grants_by_blocks: u64,
+        }
+        fn run(in_blocks_on: bool, card_rule_on: bool) -> Outcome {
+            const MB: u64 = 1 << 20;
+            const BLOCK: u64 = 64;
+            const LOOK_MS: u64 = 100;
+            let budget = 6_945u64;
+            let line = budget - 768 - 256;
+            let cap = 2_688u64;
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n.max(1)
+            };
+            let mut texs: Vec<Tex> = (0..6000)
+                .map(|i| {
+                    let pick = next(100);
+                    // 1/16 MiB: 64-256 KB, 1-8 MB, 16-32 MB.
+                    let size16 = if pick < 75 { 1 + next(4) } else if pick < 97 { 16 + next(112) } else { 256 + next(257) };
+                    Tex { size: size16, hot: i < 40, ..Tex::default() }
+                })
+                .collect();
+            let b16 = BLOCK * 16;
+            // (held, holes): sixteenths. The pool as the run had it at the start of play.
+            let mut blocks: Vec<Option<(u64, u64)>> = Vec::new();
+            let mut committed = 0u64;
+            let mut pressure = false;
+            let mut out = Outcome { worst_used: 0, waits: 0, served: 0, asked: 0, hot_let_go: 0, mean_in_mb: 0, grants_by_blocks: 0 };
+            let mut in_sum = 0u64;
+            let looks = 6_000u64;
+            for look in 1..=looks {
+                let now = look * LOOK_MS;
+                // Targets and buffers move a little (a scene's render targets come and go).
+                let non_pool = 3_760 + (look / 700 % 3) * 40;
+                let pool_of = |blocks: &[Option<(u64, u64)>]| blocks.iter().flatten().count() as u64 * BLOCK;
+                let usable_of = |blocks: &[Option<(u64, u64)>]| -> u64 {
+                    blocks
+                        .iter()
+                        .flatten()
+                        .map(|&(held, holes)| if held == 0 { b16 } else { (b16 - held).saturating_sub(holes) })
+                        .sum()
+                };
+                let near = (look / 200) * 500;
+                let mut asked: Vec<usize> = (0..40).collect();
+                asked.extend((0..60).map(|_| 40 + ((near + next(700)) % 5960) as usize));
+                // The texture pass: room asked at its start and again every 16 MiB (blocks) or
+                // 32 MiB uploaded, as `draw.rs` does.
+                let mut room = None::<(bool, bool)>;
+                let mut since16 = 0u64;
+                for i in asked {
+                    let t = &mut texs[i];
+                    t.used = now;
+                    if t.at.is_some() || t.committed {
+                        continue;
+                    }
+                    out.asked += 1;
+                    let blocks_only = room.is_some_and(|(_, only)| only);
+                    let every = if blocks_only { 16 * 16 } else { 32 * 16 };
+                    if room.is_none() || since16 >= every {
+                        since16 = 0;
+                        let pool = pool_of(&blocks);
+                        let used = non_pool + pool + committed / 16;
+                        let usable = usable_of(&blocks) * MB / 16;
+                        let credited = counted_use(used * MB, usable, 0) < line * MB;
+                        let (yes, by_blocks) = room_answer(credited, true, in_blocks_on, usable, used * MB, budget * MB);
+                        out.grants_by_blocks += u64::from(by_blocks);
+                        room = Some((yes, in_blocks_on && !credited));
+                    }
+                    let (yes, only) = room.unwrap_or_default();
+                    if !yes {
+                        out.waits += 1;
+                        continue;
+                    }
+                    let fit = blocks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(b, x)| x.map(|(held, holes)| (b, held, holes)))
+                        .filter(|&(_, held, holes)| {
+                            let free = b16 - held;
+                            t.size <= if free == b16 { free } else { free.saturating_sub(holes) }
+                        })
+                        .max_by_key(|&(_, held, _)| held);
+                    let pool = pool_of(&blocks);
+                    if let Some((b, held, holes)) = fit {
+                        blocks[b] = Some((held + t.size, holes));
+                        t.at = Some(b);
+                    } else if only || crate::pool::grow_refused(pool * MB, cap * MB, pressure) {
+                        committed += t.size;
+                        t.committed = true;
+                    } else {
+                        let b = blocks.iter().position(Option::is_none).unwrap_or_else(|| {
+                            blocks.push(None);
+                            blocks.len() - 1
+                        });
+                        blocks[b] = Some((t.size, 0));
+                        t.at = Some(b);
+                    }
+                    since16 += t.size;
+                    out.served += 1;
+                    let used = non_pool + pool_of(&blocks) + committed / 16;
+                    out.worst_used = out.worst_used.max(used);
+                }
+                let pool = pool_of(&blocks);
+                let used = non_pool + pool + committed / 16;
+                out.worst_used = out.worst_used.max(used);
+                in_sum += texs.iter().filter(|t| t.at.is_some() || t.committed).map(|t| t.size).sum::<u64>() / 16;
+                // The sweep, every 10 looks (a second).
+                if look % 10 != 0 {
+                    continue;
+                }
+                let usable = usable_of(&blocks) * MB / 16;
+                pressure = sweep_pressure_next(
+                    pressure,
+                    PressureIn {
+                        budget: budget * MB,
+                        used: used * MB,
+                        pool: pool * MB,
+                        pool_free: usable,
+                        guard: 384 * MB,
+                        pool_cap: 2_560 * MB,
+                        want_free: 400 * MB,
+                    },
+                );
+                let counted = counted_use(used * MB, usable, 0);
+                let rule = crate::host::vram_keep_below(budget * MB, counted, line * MB);
+                let rule = if card_rule_on { blocks_card_rule(budget * MB, used * MB, usable, rule) } else { rule };
+                let rule = if pressure { pressure_rule(rule, 12_000, 128 * MB) } else { rule };
+                let (idle_ms, most) = (sweep_idle_floor(rule.0, 8_000, false), rule.1);
+                let mut by_age: Vec<(u64, usize)> = texs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| (t.at.is_some() || t.committed) && now - t.used >= idle_ms)
+                    .map(|(i, t)| (t.used, i))
+                    .collect();
+                by_age.sort_unstable();
+                let mut gone = 0u64;
+                for (_, i) in by_age {
+                    if gone * MB / 16 >= most {
+                        break;
+                    }
+                    let t = texs[i];
+                    out.hot_let_go += u64::from(t.hot);
+                    gone += t.size;
+                    if let Some(b) = t.at {
+                        let (held, holes) = blocks[b].unwrap_or_default();
+                        let held = held - t.size;
+                        // A piece given back leaves part of it a hole until its neighbours go (the
+                        // runs: 556 of 556 MB free usable in B.20 run 220717, 364 of 364 in 215524).
+                        blocks[b] = Some((held, if held == 0 { 0 } else { holes + t.size / 4 }));
+                    } else {
+                        committed -= t.size;
+                    }
+                    texs[i].at = None;
+                    texs[i].committed = false;
+                }
+                let mut spare = 0;
+                for b in blocks.iter_mut() {
+                    if b.is_some_and(|(held, _)| held == 0) {
+                        spare += 1;
+                        if spare > crate::pool::capped_spares(4, pressure) {
+                            *b = None;
+                        }
+                    }
+                }
+            }
+            out.mean_in_mb = in_sum / looks;
+            out
+        }
+        let b20 = run(false, false);
+        let b21 = run(true, false);
+        // `VICTORY_ROOM_IN_BLOCKS=2`.
+        let two = run(true, true);
+        eprintln!("B.21 =2: worst {} MB, served {}, waits {}, {} MB in", two.worst_used, two.served, two.waits, two.mean_in_mb);
+        eprintln!(
+            "B.21: worst {} MB of 6,945, served {} of {} asked, waits {}, {} MB in on average, {} grants by the blocks; \
+             B.20: worst {} MB, served {}, waits {}, {} MB in",
+            b21.worst_used, b21.served, b21.asked, b21.waits, b21.mean_in_mb, b21.grants_by_blocks,
+            b20.worst_used, b20.served, b20.waits, b20.mean_in_mb
+        );
+        for (name, o) in [("=1", &b21), ("=2", &two)] {
+            assert!(o.worst_used <= 6_945 - 200, "{name}: the card at {} MB", o.worst_used);
+            assert_eq!(o.hot_let_go, 0, "{name}: Jason's textures let go");
+            assert!(o.waits < b20.waits, "{name}: waits {}, B.20 {}", o.waits, b20.waits);
+            assert!(o.mean_in_mb > b20.mean_in_mb, "{name}: {} MB in, B.20 {} MB", o.mean_in_mb, b20.mean_in_mb);
+        }
+        assert!(b21.grants_by_blocks > 0);
+        // (The model: =1 waits 18 % less than B.20 with 7 % more in, =2 9 % less with 18 % more.)
+        assert!(b21.waits * 10 < b20.waits * 9, "=1: waits {}, B.20 {}", b21.waits, b20.waits);
+    }
+
     #[test]
     fn idle_sweep_policy_keeps_vram_eviction_active_under_host_pressure() {
         // Neither card nor host pressured: card's relaxed 10-minute rule.
@@ -10962,6 +11317,76 @@ float4 lit() : SV_Target { return 1.0; }
         // Both card (VICTORY_TEXTURE_KEEP=0/1 short idle_ms) and host pressured: card eviction wins.
         assert_eq!(idle_sweep_policy(Some(1_000), (5_000, u64::MAX)), (5_000, u64::MAX, false));
         assert_eq!(idle_sweep_policy(Some(5_000), (1_000, u64::MAX)), (1_000, u64::MAX, false));
+    }
+
+    /// B.21: with 128 MB and more in the blocks a piece can take and the card under its budget
+    /// less 256 MB, `room` says yes, whatever its line, what is kept, and the real guard say.
+    #[test]
+    fn room_in_blocks_always_room_with_usable_blocks_under_budget() {
+        use super::{IN_BLOCKS_LEAST, REAL_MARGIN, room_answer, room_in_blocks};
+        const MB: u64 = 1 << 20;
+        for budget_mb in [6_926u64, 6_945, 6_964, 7_001, 7_131, 10_200, 11_013] {
+            let budget = budget_mb * MB;
+            let top = budget - REAL_MARGIN; // used must be under this
+            let useds = (0..=200).map(|i| top * i / 200).map(|u| u.min(top - 1)).chain([top - 1, top - MB, 786 * MB]);
+            for used in useds {
+                for usable_mb in [128u64, 129, 192, 256, 464, 556, 1_024, 4_096] {
+                    let usable = usable_mb * MB;
+                    for credited in [false, true] {
+                        for guard_on in [false, true] {
+                            assert!(
+                                room_answer(credited, guard_on, true, usable, used, budget).0,
+                                "no room: budget {budget_mb} MB, used {} MB, usable {usable_mb} MB, credited {credited}, guard {guard_on}",
+                                used / MB
+                            );
+                        }
+                    }
+                    assert!(room_in_blocks(usable, used, budget));
+                }
+            }
+        }
+        // B.20 run 220717 (bar256_hr768): 6,640 of 6,945 MB, 556 MB usable, the line said no.
+        assert_eq!(room_answer(false, true, true, 556 * MB, 6_640 * MB, 6_945 * MB), (true, true));
+        // The same without the switch: no room, as in B.20.
+        assert_eq!(room_answer(false, true, false, 556 * MB, 6_640 * MB, 6_945 * MB), (false, false));
+        // Never past the margin, nor with less than 128 MB a piece can take.
+        let budget = 6_945 * MB;
+        assert!(!room_in_blocks(4_096 * MB, budget - REAL_MARGIN, budget));
+        assert!(!room_in_blocks(4_096 * MB, budget + 100 * MB, budget));
+        assert!(!room_in_blocks(IN_BLOCKS_LEAST - 1, 1_000 * MB, budget));
+        assert!(!room_answer(false, true, true, 4_096 * MB, budget - REAL_MARGIN, budget).0);
+        assert!(!room_answer(true, true, true, 4_096 * MB, budget - REAL_MARGIN, budget).0, "the real guard stands");
+        assert!(!room_answer(false, false, true, IN_BLOCKS_LEAST - 1, 5_000 * MB, budget).0);
+        // The line's yes is not the blocks'.
+        assert_eq!(room_answer(true, true, true, 0, 5_000 * MB, budget), (true, false));
+        // No overflow at the ends.
+        assert!(!room_in_blocks(u64::MAX, u64::MAX, u64::MAX));
+        assert!(!room_in_blocks(u64::MAX, 0, 0));
+    }
+
+    /// B.21: the card rule under `VICTORY_ROOM_IN_BLOCKS=2` takes nothing while the blocks have room,
+    /// tops them up to 128 MB free when they have less, and is the line's near the budget.
+    #[test]
+    fn blocks_card_rule_never_takes_more_than_the_line() {
+        use super::{IN_BLOCKS_AIM, REAL_MARGIN, blocks_card_rule};
+        const MB: u64 = 1 << 20;
+        let budget = 6_945 * MB;
+        let line_rule = (1_500, 900 * MB);
+        assert_eq!(blocks_card_rule(budget, 6_640 * MB, 556 * MB, line_rule), (600_000, 900 * MB));
+        assert_eq!(blocks_card_rule(budget, 6_640 * MB, 40 * MB, line_rule), (5_000, IN_BLOCKS_AIM - 40 * MB));
+        assert_eq!(blocks_card_rule(budget, 6_640 * MB, 0, line_rule), (5_000, IN_BLOCKS_AIM));
+        // Within the margin: the line's rule.
+        assert_eq!(blocks_card_rule(budget, budget - REAL_MARGIN, 556 * MB, line_rule), line_rule);
+        assert_eq!(blocks_card_rule(budget, budget + MB, 556 * MB, line_rule), line_rule);
+        // Never more, nor sooner, than the line's rule.
+        for used_mb in (0..7_200).step_by(37) {
+            for usable_mb in (0..700).step_by(13) {
+                for rule in [(600_000, u64::MAX), (5_000, 300 * MB), (1_500, 10 * MB), (1_500, u64::MAX)] {
+                    let (idle, most) = blocks_card_rule(budget, used_mb * MB, usable_mb * MB, rule);
+                    assert!(idle >= rule.0 && most <= rule.1, "{used_mb} {usable_mb} {rule:?}");
+                }
+            }
+        }
     }
 
     #[test]
