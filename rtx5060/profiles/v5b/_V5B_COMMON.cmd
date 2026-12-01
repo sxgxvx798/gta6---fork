@@ -658,6 +658,53 @@ if defined V5B_PLACED_DIM set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_NEUTRAL_PLA
 if defined V5B_PRESSURE_FLOOR_S set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_SWEEP_PRESSURE_FLOOR_S=%V5B_PRESSURE_FLOOR_S%"
 if defined V5B_HELD_GRACE_S set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_SWEEP_HELD_GRACE_S=%V5B_HELD_GRACE_S%"
 if defined V5B_WINDOWS_BAR_MB set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_WINDOWS_BAR_MB=%V5B_WINDOWS_BAR_MB%"
+rem B.20 (EXPERIMENTAL, empty unless V5B_B20 is set before a launcher: STABLE,
+rem B.11-B.19 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B20_SMALL_WHEN_FULL_AND_V5_DIFF.md.
+rem   V5B_B20=all  the clean set. PLAY_B_EXPERIMENTAL_B20.cmd runs it with
+rem              V5B_B19..B16=none, V5B_B14=3 (no ASIDE, no NEUTRAL_CLEAR):
+rem     off:     SMALL_WHEN_FULL=0 (a texture's copy from its small levels
+rem              shifts its view's levels: a shader's Load or GetDimensions
+rem              reads another level; b_small_made 237/s in MASTER),
+rem              INPLACE_VIEW=0 + INPLACE=0 (b_direct_mb 0-12 MB, ~40 MB/s
+rem              of attempts refused), WINDOW_GROW=0 + _READONLY=0,
+rem              NEUTRAL_CLEAR=0 + _MASKS=0, TEXTURE_PASS_ASIDE=0,
+rem              LEVELS_SMALL_TILES=0, POOL_BEST_FIT=0.
+rem     speed:   RYZEN_PREP=1, LAND_BATCH=1, RT_RECLAIM_FIX=1,
+rem              FLUSH_INLINE_KB=64, COPY_MIPS_FIX=1 (B.12=5, B.13=1 and
+rem              B.15=1 underneath; CARD_STEPS=2 is the play default).
+rem     memory:  SWEEP_PRESSURE=1 + SWEEP_PRESSURE_SPARSE=1,
+rem              POOL_MAX_BLOCKS_MB=2688 (B.19: VRAM 6,808 of 7,001, no
+rem              Streamline warning), POOL_ROOM_USABLE=1 (free ranges under
+rem              2 MB are not room), SWEEP_STARVED_MB=128 (a pool at its cap
+rem              with under 128 MB free lets idle small copies go at the
+rem              card's 8 s floor). No DRAIN, no 20 s floors (B.19's deadlock).
+rem   V5B_B20=1  off + memory only (on whatever the other V5B_B* say).
+rem   V5B_B20=none  nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B20_AB (last on
+rem the command line, so these win):
+rem   V5B_SMALL_WHEN_FULL=1   small copies again (for the acid/squares A/B).
+rem   V5B_INPLACE_VIEW=2      INPLACE_VIEW=2 + INPLACE=3 again.
+rem   V5B_CARD_STEPS=1        (B.16's switch) green objects A/B.
+rem   V5B_POOL_MAX_MB=2816    another pool cap (0: none).
+rem   V5B_ROOM_USABLE=0       free ranges count whole again.
+rem   V5B_STARVED_MB=0        no starvation release.
+rem   V5B_DRAIN=1             B.19's drain, with B.20's fallback.
+rem   V5B_PRESSURE_FLOOR_S=12 a floor under pressure.
+set "V5B_B20_OFF=--set VICTORY_SMALL_WHEN_FULL=0 --set VICTORY_INPLACE_VIEW=0 --set VICTORY_INPLACE=0 --set VICTORY_WINDOW_GROW=0 --set VICTORY_WINDOW_GROW_READONLY=0 --set VICTORY_NEUTRAL_CLEAR=0 --set VICTORY_NEUTRAL_CLEAR_MASKS=0 --set VICTORY_TEXTURE_PASS_ASIDE=0 --set VICTORY_LEVELS_SMALL_TILES=0 --set VICTORY_POOL_BEST_FIT=0"
+set "V5B_B20_SPEED=--set VICTORY_RYZEN_PREP=1 --set VICTORY_LAND_BATCH=1 --set VICTORY_RT_RECLAIM_FIX=1 --set VICTORY_FLUSH_INLINE_KB=64 --set VICTORY_COPY_MIPS_FIX=1"
+set "V5B_B20_MEM=--set VICTORY_SWEEP_PRESSURE=1 --set VICTORY_SWEEP_PRESSURE_SPARSE=1 --set VICTORY_POOL_MAX_BLOCKS_MB=2688 --set VICTORY_POOL_ROOM_USABLE=1 --set VICTORY_SWEEP_STARVED_MB=128"
+set "V5B_B20_SET="
+if "%V5B_B20%"=="all" set "V5B_B20_SET=%V5B_B20_SPEED% %V5B_B20_OFF% %V5B_B20_MEM%"
+if "%V5B_B20%"=="1" set "V5B_B20_SET=%V5B_B20_OFF% %V5B_B20_MEM%"
+set "V5B_B20_AB="
+if defined V5B_SMALL_WHEN_FULL set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SMALL_WHEN_FULL=%V5B_SMALL_WHEN_FULL%"
+if "%V5B_INPLACE_VIEW%"=="2" set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_INPLACE_VIEW=2 --set VICTORY_INPLACE=3"
+if defined V5B_POOL_MAX_MB set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_POOL_MAX_BLOCKS_MB=%V5B_POOL_MAX_MB%"
+if defined V5B_ROOM_USABLE set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_POOL_ROOM_USABLE=%V5B_ROOM_USABLE%"
+if defined V5B_STARVED_MB set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SWEEP_STARVED_MB=%V5B_STARVED_MB%"
+if defined V5B_DRAIN set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SWEEP_DRAIN=%V5B_DRAIN%"
+if defined V5B_PRESSURE_FLOOR_S set "V5B_B20_AB=%V5B_B20_AB% --set VICTORY_SWEEP_PRESSURE_FLOOR_S=%V5B_PRESSURE_FLOOR_S%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

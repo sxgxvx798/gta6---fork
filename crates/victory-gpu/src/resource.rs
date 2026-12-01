@@ -3685,8 +3685,20 @@ pub(crate) fn let_go_idle() {
     // flush is not held to it, nor the PC's rule (title memory no longer mapped: nothing
     // draws it again).
     let idle_ms = sweep_idle_floor(idle_ms, sweep_idle_floor_ms(), flush != 0 || unmapped_only);
-    // B.19 (`VICTORY_SWEEP_PRESSURE_FLOOR_S`): and under pressure the pressure's own floor.
-    let idle_ms = if pressure { sweep_idle_floor(idle_ms, pressure_floor_ms(), unmapped_only) } else { idle_ms };
+    // B.20 (`VICTORY_SWEEP_STARVED_MB`): a pool at its cap with almost nothing free.
+    let starved = pressure && {
+        let cap = match crate::pool::max_blocks_bytes() {
+            0 => pressure_pool_bytes(),
+            cap => cap,
+        };
+        pool_starved(crate::pool::texture_room(), crate::pool::texture_block_bytes(), cap, starved_bytes(), 64 << 20)
+    };
+    if starved {
+        STARVED[0].fetch_add(1, Relaxed);
+    }
+    // B.19 (`VICTORY_SWEEP_PRESSURE_FLOOR_S`): and under pressure the pressure's own floor (B.20:
+    // not while starved).
+    let idle_ms = if pressure && !starved { sweep_idle_floor(idle_ms, pressure_floor_ms(), unmapped_only) } else { idle_ms };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3857,6 +3869,7 @@ pub(crate) fn let_go_idle() {
     let held_grace = held_grace_ms();
     // B.19 (`VICTORY_SWEEP_DRAIN=1`): the blocks' fullness, once a look.
     let drain_fills = (pressure && sweep_drain()).then(crate::pool::block_fills);
+    let any_sparse = drain_fills.as_ref().is_some_and(crate::pool::BlockFills::any_sparse);
     // Without one, a bounded slice of textures at each look (`VICTORY_TEXTURE_SWEEP=whole`: all).
     let part = if most != u64::MAX {
         0
@@ -3944,8 +3957,13 @@ pub(crate) fn let_go_idle() {
                 && kept_small(made.as_ref().map(|(host, _)| host.bytes), keep_small_bytes())
             {
                 // B.19: draining, by its block alone.
-                let drained = drain_fills.as_ref().map(|fills| {
-                    drain_small_goes(made.as_ref().and_then(|(host, _)| crate::pool::fill_quarter(&host.texture, fills)))
+                // (B.20: unless no block is under half full, or the pool is starved.)
+                let drained = drain_fills.as_ref().and_then(|fills| {
+                    drain_rule(
+                        made.as_ref().and_then(|(host, _)| crate::pool::fill_quarter(&host.texture, fills)),
+                        any_sparse,
+                        starved,
+                    )
                 });
                 // B.18: under pressure a small copy unused for its time to live goes too.
                 if let Some(goes) = drained {
@@ -3954,6 +3972,10 @@ pub(crate) fn let_go_idle() {
                         SMALL_KEPT.fetch_add(1, Relaxed);
                     }
                     goes
+                } else if starved {
+                    // B.20: starved, a small copy idle past the floor goes.
+                    STARVED[1].fetch_add(1, Relaxed);
+                    true
                 } else if !pressure
                     || small_stays(
                         pressure,
@@ -4664,6 +4686,44 @@ fn sweep_drain() -> bool {
 fn drain_small_goes(quarter: Option<u8>) -> bool {
     quarter.is_some_and(|q| q <= 1)
 }
+
+/// B.20: what [`sweep_drain`] says of a small copy: `Some(goes)` while some block is under half
+/// full (`any_sparse`) and the pool is not starved; `None`: it stands aside, and the small copy
+/// goes by its time to live as without it.
+///
+/// Why (B.19 run 20261201-202600, 2.8 min): every block of the pool at its cap (2,688 MB) was
+/// over half full (11-33 MB free), so the drain kept all 166,467 small copies it looked at and let
+/// none go; with the 20 s floors the sweep let 47 copies go in all, and the world went white.
+#[cfg(any(windows, test))]
+fn drain_rule(quarter: Option<u8>, any_sparse: bool, starved: bool) -> Option<bool> {
+    (any_sparse && !starved).then(|| drain_small_goes(quarter))
+}
+
+/// `VICTORY_SWEEP_STARVED_MB` (B.20; unset or 0: off; up to 1024): under pressure, a texture pool
+/// at its blocks' cap (`VICTORY_POOL_MAX_BLOCKS_MB`, else `VICTORY_SWEEP_PRESSURE_POOL_MB`) with
+/// less than this free is starved ([`pool_starved`]): the sweep then takes the floor of the card's
+/// rule (`VICTORY_SWEEP_IDLE_FLOOR_MS`) instead of the pressure's (`VICTORY_SWEEP_PRESSURE_FLOOR_S`)
+/// and lets small copies go once idle that long, whatever their time to live and the drain say.
+/// Copies used within the floor and those held lately (`VICTORY_SWEEP_HELD_GRACE_S`) still stay.
+#[cfg(windows)]
+fn starved_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_STARVED_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb.min(1024)) << 20
+    })
+}
+
+/// Whether the texture pool is starved: a line set (`want`, bytes; 0: never), less than it free in
+/// the blocks, and no room to grow one more block of `block` bytes under `cap`.
+#[cfg(any(windows, test))]
+fn pool_starved(free: u64, blocks: u64, cap: u64, want: u64, block: u64) -> bool {
+    want != 0 && free < want && blocks.saturating_add(block) > cap
+}
+
+/// B.20, since the start ([`starved_bytes`]): looks the pool was starved at, and small copies let
+/// go for it.
+#[cfg(windows)]
+pub(crate) static STARVED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// B.19, since the start ([`sweep_drain`]): small copies let go from blocks under half full, and
 /// those kept as their blocks were fuller.
@@ -10626,6 +10686,264 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(sweep_idle_floor(30_000, 20_000, false), 30_000);
         assert_eq!(sweep_idle_floor(3_000, 20_000, true), 3_000);
         assert_eq!(sweep_idle_floor(3_000, 0, false), 3_000);
+    }
+
+    /// B.20 (`VICTORY_SWEEP_STARVED_MB`, the drain's fallback): B.19's pool at its cap with 11 MB
+    /// free is starved; the drain stands aside with no block under half full, or starved.
+    #[test]
+    fn starved_pool_and_drain_fallback() {
+        use super::{drain_rule, pool_starved};
+        const MB: u64 = 1 << 20;
+        assert!(pool_starved(11 * MB, 2688 * MB, 2688 * MB, 128 * MB, 64 * MB));
+        assert!(!pool_starved(11 * MB, 2560 * MB, 2688 * MB, 128 * MB, 64 * MB), "room for a block");
+        assert!(!pool_starved(400 * MB, 2688 * MB, 2688 * MB, 128 * MB, 64 * MB));
+        assert!(!pool_starved(11 * MB, 2688 * MB, 2688 * MB, 0, 64 * MB), "off");
+        assert_eq!(drain_rule(Some(3), true, false), Some(false));
+        assert_eq!(drain_rule(Some(0), true, false), Some(true));
+        assert_eq!(drain_rule(Some(3), false, false), None, "no sparse block: by time to live");
+        assert_eq!(drain_rule(Some(0), true, true), None, "starved: by the floor");
+    }
+
+    /// B.20: the texture pool and the idle sweep's pressure, simulated: 10,000 looks of 100 ms
+    /// over 4,000 textures (three quarters small, a fifth middling, one in twenty of 16-32 MB),
+    /// 40 of them Jason's (used every look), the rest streamed by a moving neighbourhood. Bytes in
+    /// MiB, blocks of 64; a piece fits a block only into half its free part (holes). The pressure,
+    /// the pool's cap, the floors, the drain and the starvation release are the real functions.
+    /// B.20's policy: the card never 300 MB past its budget, the pool never starved (under 128
+    /// MB free at its cap) for more than 20 s running (the turnover of a driven-past
+    /// neighbourhood: grace and floor), and no texture of Jason's let go. B.19's policy (drain
+    /// without its fallback, 20 s floor and grace, no release, holes counted as room) in the same
+    /// model starves longer, and its fallbacks past the cap take the card far past its budget.
+    /// A model of the policy, not of D3D12: it proves no more than the functions it calls.
+    #[cfg(windows)]
+    #[test]
+    fn pool_simulation_never_starves_or_overflows() {
+        use super::{
+            PressureIn, drain_rule, kept_small, pool_starved, pressure_rule, small_stays, sparse_first_order,
+            sweep_idle_floor, sweep_pressure_next,
+        };
+        #[derive(PartialEq)]
+        enum Drain {
+            Off,
+            B19,
+            WithFallback,
+        }
+        struct Policy {
+            floor_s: u64,
+            starved_mb: u64,
+            drain: Drain,
+            room_usable: bool,
+            grace_s: u64,
+        }
+        #[derive(Clone, Copy, Default)]
+        struct Tex {
+            size: u64,
+            at: Option<usize>,
+            committed: bool,
+            used: u64,
+            held_until: u64,
+            hot: bool,
+        }
+        struct Outcome {
+            worst_vram_over: i64,
+            longest_starved: u64,
+            hot_let_go: u64,
+            let_go: u64,
+            waits: u64,
+        }
+        fn run(policy: &Policy) -> Outcome {
+            const MB: u64 = 1 << 20;
+            const BLOCK: u64 = 64;
+            const LOOK_MS: u64 = 100;
+            let budget = 6964u64;
+            let non_pool = 4013u64; // MASTER: 7,341 used less 3,328 of blocks
+            let cap = 2688u64;
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n.max(1)
+            };
+            let mut texs: Vec<Tex> = (0..4000)
+                .map(|i| {
+                    let pick = next(100);
+                    let size16 = if pick < 75 { 1 + next(4) } else if pick < 95 { 16 + next(112) } else { 256 + next(257) };
+                    Tex { size: size16, hot: i < 40, ..Tex::default() } // size in 1/16 MiB
+                })
+                .collect();
+            let mut blocks: Vec<Option<(u64, u64)>> = Vec::new(); // (held, holes), sixteenths
+            let mut committed = 0u64;
+            let mut pressure = false;
+            let mut starved_run = 0u64;
+            let mut out = Outcome { worst_vram_over: i64::MIN, longest_starved: 0, hot_let_go: 0, let_go: 0, waits: 0 };
+            let b16 = BLOCK * 16;
+            for look in 1..=10_000u64 {
+                let now = look * LOOK_MS;
+                let pool = blocks.iter().flatten().count() as u64 * BLOCK;
+                let free16: u64 = blocks.iter().flatten().map(|&(held, _)| b16 - held).sum();
+                let usable16: u64 = blocks
+                    .iter()
+                    .flatten()
+                    .map(|&(held, holes)| if held == 0 { b16 } else { (b16 - held).saturating_sub(holes) / 2 })
+                    .sum();
+                let used = non_pool + pool + committed / 16;
+                // Uses: Jason's every look, 60 of the neighbourhood (driving: it moves on every
+                // 20 s). The title's heap keeps a slot of one in five for 20-60 s after
+                // (bindless): the sweep cannot let those go meanwhile.
+                let near = (look / 200) * 400;
+                let mut asked: Vec<usize> = (0..40).collect();
+                asked.extend((0..60).map(|_| 40 + ((near + next(1200)) % 3960) as usize));
+                for i in asked {
+                    let hold = if next(10) < 2 { 20_000 + next(40_000) } else { 0 };
+                    let t = &mut texs[i];
+                    t.used = now;
+                    t.held_until = t.held_until.max(now + hold);
+                    if t.at.is_some() || t.committed {
+                        continue;
+                    }
+                    // Room: the card less the blocks' free part under 97 % of its budget (B.20:
+                    // only the part a piece can still take, `VICTORY_POOL_ROOM_USABLE`).
+                    let used16 = used * 16 + t.size;
+                    let room_free = if policy.room_usable { usable16 } else { free16 };
+                    if used16.saturating_sub(room_free) > budget * 16 / 100 * 97 {
+                        out.waits += 1;
+                        continue;
+                    }
+                    let fit = blocks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(b, x)| x.map(|(held, holes)| (b, held, holes)))
+                        .filter(|&(_, held, holes)| {
+                            let free = b16 - held;
+                            t.size <= if free == b16 { free } else { free.saturating_sub(holes) / 2 }
+                        })
+                        .max_by_key(|&(_, held, _)| held);
+                    if let Some((b, held, holes)) = fit {
+                        blocks[b] = Some((held + t.size, holes));
+                        t.at = Some(b);
+                    } else if crate::pool::grow_refused(pool * MB, cap * MB, pressure) {
+                        committed += t.size;
+                        t.committed = true;
+                    } else {
+                        let b = blocks.iter().position(Option::is_none).unwrap_or_else(|| {
+                            blocks.push(None);
+                            blocks.len() - 1
+                        });
+                        blocks[b] = Some((t.size, 0));
+                        t.at = Some(b);
+                    }
+                }
+                // The sweep, every 10 looks (a second).
+                if look % 10 != 0 {
+                    continue;
+                }
+                let pool = blocks.iter().flatten().count() as u64 * BLOCK;
+                let free16: u64 = blocks.iter().flatten().map(|&(held, _)| b16 - held).sum();
+                let used = non_pool + pool + committed / 16;
+                out.worst_vram_over = out.worst_vram_over.max(used as i64 - budget as i64);
+                pressure = sweep_pressure_next(
+                    pressure,
+                    PressureIn {
+                        budget: budget * MB,
+                        used: used * MB,
+                        pool: pool * MB,
+                        pool_free: free16 * MB / 16,
+                        guard: 384 * MB,
+                        pool_cap: 2560 * MB,
+                        want_free: 400 * MB,
+                    },
+                );
+                let starved = pressure && pool_starved(free16 * MB / 16, pool * MB, cap * MB, policy.starved_mb * MB, BLOCK * MB);
+                starved_run = if pool_starved(free16 * MB / 16, pool * MB, cap * MB, 128 * MB, BLOCK * MB) { starved_run + 1 } else { 0 };
+                out.longest_starved = out.longest_starved.max(starved_run);
+                if !pressure {
+                    continue;
+                }
+                let (idle_ms, most) = pressure_rule((3_000, 512 * MB), 12_000, 128 * MB);
+                let idle_ms = sweep_idle_floor(idle_ms, 8_000, false);
+                let idle_ms = if starved { idle_ms } else { sweep_idle_floor(idle_ms, policy.floor_s * 1000, false) };
+                let quarter = |b: usize, blocks: &[Option<(u64, u64)>]| blocks[b].map(|(held, _)| (held * 4 / b16).min(3) as u8);
+                let any_sparse = blocks.iter().enumerate().any(|(b, _)| quarter(b, &blocks).is_some_and(|q| q <= 1));
+                let mut by_age: Vec<(u64, usize)> = texs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| (t.at.is_some() || t.committed) && now - t.used >= idle_ms)
+                    .map(|(i, t)| (t.used, i))
+                    .collect();
+                by_age.sort_unstable();
+                let quarters: Vec<Option<u8>> =
+                    by_age.iter().take(1024).map(|&(_, i)| texs[i].at.and_then(|b| quarter(b, &blocks))).collect();
+                sparse_first_order(&mut by_age, &quarters);
+                let mut gone = 0u64;
+                for (_, i) in by_age {
+                    if gone * MB / 16 >= most {
+                        break;
+                    }
+                    let t = texs[i];
+                    // Held by a slot now, or lately (`VICTORY_SWEEP_HELD_GRACE_S`): stays.
+                    if t.held_until > now || now - t.used < policy.grace_s * 1000 {
+                        continue;
+                    }
+                    if kept_small(Some(t.size * MB / 16), 256 << 10) {
+                        let q = t.at.and_then(|b| quarter(b, &blocks));
+                        let decided = match policy.drain {
+                            Drain::Off => None,
+                            Drain::B19 => Some(q.is_some_and(|q| q <= 1)),
+                            Drain::WithFallback => drain_rule(q, any_sparse, starved),
+                        };
+                        let goes = match decided {
+                            Some(goes) => goes,
+                            None if starved => true,
+                            None => !small_stays(true, 60_000, now - t.used >= 60_000),
+                        };
+                        if !goes {
+                            continue;
+                        }
+                    }
+                    out.let_go += 1;
+                    out.hot_let_go += u64::from(t.hot);
+                    gone += t.size;
+                    if let Some(b) = t.at {
+                        let (held, holes) = blocks[b].unwrap_or_default();
+                        let held = held - t.size;
+                        // A piece given back leaves a hole until its neighbours go.
+                        blocks[b] = Some((held, if held == 0 { 0 } else { holes + t.size / 2 }));
+                    } else {
+                        committed -= t.size;
+                    }
+                    texs[i].at = None;
+                    texs[i].committed = false;
+                }
+                // Empty blocks past one spare go back to the card.
+                let mut spare = 0;
+                for b in blocks.iter_mut() {
+                    if b.is_some_and(|(held, _)| held == 0) {
+                        spare += 1;
+                        if spare > crate::pool::capped_spares(2, true) {
+                            *b = None;
+                        }
+                    }
+                }
+            }
+            out
+        }
+        let b19 = run(&Policy { floor_s: 20, starved_mb: 0, drain: Drain::B19, room_usable: false, grace_s: 20 });
+        // PLAY_B_EXPERIMENTAL_B20: no pressure floor (the card's 8 s), no drain, grace 10 s.
+        let b20 = run(&Policy { floor_s: 0, starved_mb: 128, drain: Drain::Off, room_usable: true, grace_s: 10 });
+        // Its A/B with the drain (B.20's fallback) and a 12 s floor.
+        let drained = run(&Policy { floor_s: 12, starved_mb: 128, drain: Drain::WithFallback, room_usable: true, grace_s: 10 });
+        assert!(drained.worst_vram_over <= 300 && drained.longest_starved <= 20 && drained.hot_let_go == 0);
+        eprintln!(
+            "B.20: over {} MB, starved {} s, let go {}, waits {}; B.19: over {} MB, starved {} s, let go {}, waits {}",
+            b20.worst_vram_over, b20.longest_starved, b20.let_go, b20.waits, b19.worst_vram_over, b19.longest_starved, b19.let_go, b19.waits
+        );
+        assert!(b20.worst_vram_over <= 300, "card over its budget by {} MB", b20.worst_vram_over);
+        assert!(b20.longest_starved <= 20, "pool starved {} s running", b20.longest_starved);
+        assert_eq!(b20.hot_let_go, 0, "Jason's textures let go");
+        assert!(b20.let_go > 0);
+        assert!(b19.longest_starved > b20.longest_starved, "B.19 {} s, B.20 {} s", b19.longest_starved, b20.longest_starved);
+        assert!(b19.worst_vram_over > 300, "B.19's room counted holes as room: {} MB", b19.worst_vram_over);
     }
 
     #[test]

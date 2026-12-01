@@ -55,6 +55,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // B.19 (`VICTORY_POOL_MAX_BLOCKS_MB`): under the sweep's pressure one empty block at most.
     let texture_limit = capped_spares(texture_limit, max_blocks_bytes() != 0 && crate::resource::sweep_pressured());
     SPARES.store(texture_limit, Ordering::Relaxed);
+    if room_usable() {
+        count_usable();
+    }
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
@@ -156,7 +159,7 @@ pub(crate) fn b19_counts() -> [u64; 3] {
 /// Why (B.18 run 20261201-181956, 13.9 min): the blocks grew in 64 MiB steps to 3,968 MB while
 /// 1,102 MB of them lay free in ranges of 50-58 MB at the widest; a 16-32 MiB piece found no range
 /// and made a block, the card at 7,865 of 6,971 MB.
-fn max_blocks_bytes() -> u64 {
+pub(crate) fn max_blocks_bytes() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let mb = std::env::var("VICTORY_POOL_MAX_BLOCKS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
@@ -181,7 +184,7 @@ pub(crate) fn capped_spares(limit: usize, capped: bool) -> usize {
 }
 
 /// Bytes of the texture pools' blocks now.
-fn texture_block_bytes() -> u64 {
+pub(crate) fn texture_block_bytes() -> u64 {
     (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * BLOCK
 }
 
@@ -825,7 +828,52 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
-    lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
+    let free = lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes;
+    // B.20 (`VICTORY_POOL_ROOM_USABLE`): only what a piece can still take.
+    if room_usable() { free.min(USABLE.load(Ordering::Relaxed)) } else { free }
+}
+
+/// `VICTORY_POOL_ROOM_USABLE=1` (B.20; off unless set): the free part of the texture blocks that
+/// counts as room on the card ([`texture_room`]: the card's rule, the room for small copies, the
+/// sweep's pressure) is only what a piece can still take ([`usable_bytes`]: empty blocks whole, else
+/// free ranges of [`USABLE_RANGE`] and more), counted once a second ([`room`]).
+///
+/// Why (B.18, WORKHORSE, MASTER runs, 2026-12-01): 644-1,102 MB free in the blocks with their
+/// widest range 23-58 MB; counted whole as room, the card's rule saw the card 600-1,100 MB emptier
+/// than it was (7,341 MB used of a 6,964 MB budget in MASTER, 2,166 Streamline warnings), and with
+/// `VICTORY_POOL_MAX_BLOCKS_MB` the textures made beside the blocks past the cap would take the
+/// card further past its budget (the pool simulation in `crate::resource`'s tests).
+pub(crate) fn room_usable() -> bool {
+    crate::asked_for!("VICTORY_POOL_ROOM_USABLE")
+}
+
+/// The smallest free range that counts as room ([`room_usable`]).
+const USABLE_RANGE: u64 = 2 << 20;
+
+/// [`usable_bytes`] of the texture blocks at the last [`room`].
+static USABLE: AtomicU64 = AtomicU64::new(0);
+
+/// Of a block of `size` bytes with free ranges `ranges`: all of it if empty, else the ranges of
+/// at least `least` bytes.
+pub(crate) fn usable_bytes(size: u64, ranges: impl Iterator<Item = u64> + Clone, least: u64) -> u64 {
+    if ranges.clone().any(|len| len == size) {
+        return size;
+    }
+    ranges.filter(|&len| len >= least).sum()
+}
+
+/// For the telemetry CSV (B.20): [`USABLE`] at the last count, MiB (0 without [`room_usable`]).
+pub(crate) fn usable_mb() -> u64 {
+    USABLE.load(Ordering::Relaxed) >> 20
+}
+
+/// [`USABLE`] now, each texture pool under its lock once.
+fn count_usable() {
+    let of = |p: &Pool<ID3D12Heap>| -> u64 {
+        p.blocks.iter().flatten().map(|b| usable_bytes(b.size, b.free.0.values().copied(), USABLE_RANGE)).sum()
+    };
+    let usable = of(&*lock(&TEXTURES)) + of(&*lock(&SMALL));
+    USABLE.store(usable, Ordering::Relaxed);
 }
 
 /// The widest free range of the texture blocks now (both pools): a texture no
@@ -842,6 +890,14 @@ pub(crate) fn texture_widest_free() -> u64 {
 pub(crate) struct BlockFills {
     textures: Vec<Option<u8>>,
     small: Vec<Option<u8>>,
+}
+
+impl BlockFills {
+    /// B.20: whether any block lies under half full (fullness quarter 0 or 1): with none,
+    /// `VICTORY_SWEEP_DRAIN` has nothing to drain and stands aside (`crate::resource`).
+    pub(crate) fn any_sparse(&self) -> bool {
+        self.textures.iter().chain(&self.small).flatten().any(|&q| q <= 1)
+    }
 }
 
 /// [`BlockFills`] now, each pool under its lock once.
@@ -1631,6 +1687,16 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B.20 (`VICTORY_POOL_ROOM_USABLE`): an empty block whole, else its ranges of 2 MiB and more.
+    #[test]
+    fn usable_room_of_a_block() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(usable_bytes(BLOCK, [BLOCK].into_iter(), 2 * MIB), BLOCK);
+        assert_eq!(usable_bytes(BLOCK, [MIB, 3 * MIB, 2 * MIB].into_iter(), 2 * MIB), 5 * MIB);
+        assert_eq!(usable_bytes(BLOCK, [64 << 10, MIB].into_iter(), 2 * MIB), 0);
+        assert_eq!(usable_bytes(BLOCK, std::iter::empty(), 2 * MIB), 0);
+    }
 
     /// B.19: the pool's growth cap and the spares kept under it.
     #[test]

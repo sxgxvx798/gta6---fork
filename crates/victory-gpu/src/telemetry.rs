@@ -126,11 +126,12 @@ b_swn_show_later,b_swn_unmake,b_swn_first_upload,b_swn_dynamic,b_swn_new_later,b
 b_null_buffer,b_null_texture,b_null_other,b_clear_more,b_clear_masks,\
 b_win_cells_marked,b_null_tex_ms,b_null_tex_nodim,b_null_tex_otherdim,b_null_tex_nostandin,b_null_uav,b_null_tex_fixed,\
 b_pool_blocks_freed,b_pool_blocks_freed_mb,b_pool_grow_refused,b_drain_small_gone,b_drain_small_kept,\
-b_texpass_prep_ms,b_texpass_other_ms\n";
+b_texpass_prep_ms,b_texpass_other_ms,\
+b_pool_starved,b_starved_small_gone,b_pool_usable_mb\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 279;
+const COLUMNS: usize = 282;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -461,6 +462,11 @@ pub(crate) fn record(w: FrameWindow) {
     let [prep_ns, other_ns] = crate::draw::take_texture_pass_split();
     let texpass_prep_ms = prep_ns as f64 / 1e6 / frames;
     let texpass_other_ms = other_ns as f64 / 1e6 / frames;
+    // B.20, since the start: sweeps that found the pool starved (`VICTORY_SWEEP_STARVED_MB`) and
+    // small copies let go for it; the blocks' free part a piece can still take
+    // (`VICTORY_POOL_ROOM_USABLE`), MB now.
+    let starved = crate::resource::STARVED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let pool_usable = crate::pool::usable_mb();
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -526,7 +532,7 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -791,6 +797,9 @@ pub(crate) fn record(w: FrameWindow) {
         drain[1],
         texpass_prep_ms,
         texpass_other_ms,
+        starved[0],
+        starved[1],
+        pool_usable,
     );
     let _ = state.writer.flush();
 }
@@ -866,5 +875,7 @@ mod tests {
         assert_eq!(names[276], "b_drain_small_kept");
         assert_eq!(names[277], "b_texpass_prep_ms");
         assert_eq!(names[278], "b_texpass_other_ms");
+        assert_eq!(names[279], "b_pool_starved");
+        assert_eq!(names[281], "b_pool_usable_mb");
     }
 }
