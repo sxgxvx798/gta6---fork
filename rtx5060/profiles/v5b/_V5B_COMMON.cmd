@@ -154,6 +154,33 @@ set V5B_LIMITS=--set VICTORY_CARD_ALL=0 ^
  --set VICTORY_TEXTURE_SOFT_MB=2560 ^
  --set VICTORY_CARD_BUFFERS_MB=1024
 
+rem B.8 (EXPERIMENTAL, empty unless V5B_B8 is set before a launcher: STABLE
+rem and DIAGNOSTIC's default mode do not change). Only switches this base
+rem already has; none is in the shader cache key (cache-v5b stays valid).
+rem   V5B_B8=1  GUARD_HOT=50     a block the title writes again within 50 ms
+rem                              of its last guard is left open that long
+rem                              and copied at each refresh instead of
+rem                              faulting (V4/V5 had it; V5B ran 35-41k page
+rem                              faults/s against V4's 19.5k and V5.9's 16.9k).
+rem             PLACED_READS=1   a fill behind a copy at its place reads the
+rem                              copy's bytes on the card instead of the
+rem                              submission waiting for the flights to land
+rem                              (V4/V5 had it; off by default here).
+rem   V5B_B8=2  1 + FILL_TITLE=1 + FILL_TITLE_FAST=1: small fills of upload
+rem                              memory the title wrote itself go on without
+rem                              waiting for landings (the base's switch, off
+rem                              by default; risk: a constant a shader in the
+rem                              air writes is read as it was). FAST asks the
+rem                              lock-free question first (B.8 port, tapin).
+rem   V5B_WINDOWS_BAR_MB=<n>     cap for windows in CPU-mapped VRAM (base on
+rem                              this laptop: 4096; run 030025 held 1.1 GB).
+rem                              Windows over it go to PC memory: frees VRAM,
+rem                              costs RAM. Unset: the base decides.
+set "V5B_B8_SET="
+if "%V5B_B8%"=="1" set "V5B_B8_SET=--set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1"
+if "%V5B_B8%"=="2" set "V5B_B8_SET=--set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1 --set VICTORY_FILL_TITLE=1 --set VICTORY_FILL_TITLE_FAST=1"
+if defined V5B_WINDOWS_BAR_MB set "V5B_B8_SET=%V5B_B8_SET% --set VICTORY_WINDOWS_BAR_MB=%V5B_WINDOWS_BAR_MB%"
+
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%I"

@@ -13,7 +13,11 @@
 //! `tex_wait_no_place`. `neutral_standins` counts here what this base counts
 //! (slots given the gray stand-in, `NEUTRAL_KINDS`), not the fork's per-draw
 //! figure: compare it between runs of this base only. Three columns are
-//! added at the end: `b_gone_neutral`, `b_low_ram_mode`, `b_xmem_title`.
+//! added at the end: `b_gone_neutral`, `b_low_ram_mode`, `b_xmem_title`;
+//! B.6/B.7 add the memory breakdown after them, and B.8 the waits of the
+//! submitting threads for landings (`b_settles` .. `b_relay_idle_ms`, the
+//! figures of the log's "submissions sent ahead" lines) and the small fills
+//! of `VICTORY_FILL_TITLE` (`b_fill_title_asked`, `b_fill_title_passed`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -51,6 +55,8 @@ pub(crate) struct FrameWindow {
     pub(crate) readback_ms: f64,
     pub(crate) readback_mb: f64,
     pub(crate) dropped_draws: f64,
+    /// B.8: `crate::host::settle_waits`, per frame.
+    pub(crate) waits: [f64; 10],
 }
 
 struct CsvState {
@@ -72,11 +78,13 @@ pool_drain_chosen,pool_drain_emptied,pool_drain_given_up,pool_moved,pool_moved_m
 b_gone_neutral,b_low_ram_mode,b_xmem_title,\
 b_card_copies_mb,b_windows_card_mb,b_arena_card_mb,b_windows_mapped_mb,b_mirror_private_mb,b_mirror_file_mb,\
 b_sysmem_copies_mb,b_upload_chunks_mb,b_upload_other_mb,b_title_pages_mb,b_title_committed_mb,\
-b_pipelines_made,b_pipelines_loaded,b_returned_kept,b_direct_mb\n";
+b_pipelines_made,b_pipelines_loaded,b_returned_kept,b_direct_mb,\
+b_settles,b_settle_wait_ms,b_wait_sync_ms,b_wait_read_ms,b_wait_read_fill_ms,b_wait_read_copy_ms,b_wait_read_texture_ms,\
+b_wait_most_ms,b_relay_fetch_ms,b_relay_idle_ms,b_fill_title_asked,b_fill_title_passed\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 82;
+const COLUMNS: usize = 94;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -192,6 +200,16 @@ pub(crate) fn record(w: FrameWindow) {
     let returned_kept = crate::resource::RETURNED_KEPT.load(Ordering::Relaxed);
     // B.7: title memory the GPU reads in place (`VICTORY_INPLACE_VIEW`, `VICTORY_INPLACE=3`).
     let direct = crate::residency::direct_live_bytes() / MIB;
+    // B.8: small fills that went on without waiting (`VICTORY_FILL_TITLE=1`), per frame.
+    let [fill_asked, fill_passed] = {
+        static PREV: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let frames = w.frames.max(1) as f64;
+        [0, 1].map(|i| {
+            let now = crate::host::FILL_TITLE_STATS[i].load(Ordering::Relaxed);
+            now.saturating_sub(PREV[i].swap(now, Ordering::Relaxed)) as f64 / frames
+        })
+    };
+    let waits = w.waits;
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -243,7 +261,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},,,,{},{},{},{},{},{},,,{},,\
          ,,,,,,,,\
          {},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -311,6 +330,18 @@ pub(crate) fn record(w: FrameWindow) {
         pipelines_loaded,
         returned_kept,
         direct,
+        waits[0],
+        waits[1],
+        waits[2],
+        waits[3],
+        waits[4],
+        waits[5],
+        waits[6],
+        waits[7],
+        waits[8],
+        waits[9],
+        fill_asked,
+        fill_passed,
     );
     let _ = state.writer.flush();
 }
@@ -332,5 +363,8 @@ mod tests {
         assert_eq!(names[67], "b_card_copies_mb");
         assert_eq!(names[80], "b_returned_kept");
         assert_eq!(names[81], "b_direct_mb");
+        assert_eq!(names[82], "b_settles");
+        assert_eq!(names[91], "b_relay_idle_ms");
+        assert_eq!(names[93], "b_fill_title_passed");
     }
 }

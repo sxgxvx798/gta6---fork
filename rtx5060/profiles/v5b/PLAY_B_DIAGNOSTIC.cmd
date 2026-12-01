@@ -13,6 +13,9 @@ rem   set V5B_DIAG=b5        B.5 as run on 12-01 02:22 (no returned-texture
 rem                          protection: VICTORY_RETURNED_IDLE_MS=0).
 rem   set V5B_DIAG=b6        B.6 as run on 12-01 03:00: no in-place copies,
 rem                          returned textures kept 20 s by the sweep only.
+rem   set V5B_DIAG=b8        STABLE + the B.8 CPU set (V5B_B8=1: GUARD_HOT=50,
+rem                          PLACED_READS=1; see _V5B_COMMON.cmd).
+rem   set V5B_DIAG=b8fill    b8 + FILL_TITLE=1 + FILL_TITLE_FAST=1 (V5B_B8=2).
 rem   set V5B_DIAG=vanilla   the base without the fork's fixes.
 rem   set V5B_DIAG_FG=3      before running: FG 3X instead of 2X.
 rem ============================================================================
@@ -23,6 +26,8 @@ set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS%"
 if /i "%V5B_DIAG%"=="b4" set "DIAG_EXTRA=%V5B_FIXES% --set VICTORY_TEXTURE_ROOM_PERCENT=88"
 if /i "%V5B_DIAG%"=="b5" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_RETURNED_IDLE_MS=0"
 if /i "%V5B_DIAG%"=="b6" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_INPLACE_VIEW=0 --set VICTORY_INPLACE=0 --set VICTORY_RETURNED_IDLE_MS=20000 --set VICTORY_SLOT_EVICT_IDLE_MS=0"
+if /i "%V5B_DIAG%"=="b8" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1"
+if /i "%V5B_DIAG%"=="b8fill" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1 --set VICTORY_FILL_TITLE=1 --set VICTORY_FILL_TITLE_FAST=1"
 if /i "%V5B_DIAG%"=="vanilla" set "DIAG_EXTRA="
 set "INT_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_internal.csv"
 set "MON_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_monitor.csv"

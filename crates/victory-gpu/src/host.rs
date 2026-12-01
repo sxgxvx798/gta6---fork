@@ -5934,7 +5934,70 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
-    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+    if !on || len > SMALL {
+        return false;
+    }
+    FILL_TITLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let passed = fill_title_order(
+        fill_title_fast(),
+        || crate::watch::written_since_taken(src, len),
+        || !crate::watch::landed_lately(src, len, 600),
+    );
+    if passed {
+        FILL_TITLE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    passed
+}
+
+/// [`fill_is_titles`]' two questions, in the order asked: the one that
+/// takes the guards' lock first (as before), or with `fast` the lock-free
+/// one first (`VICTORY_FILL_TITLE_FAST=1`; off by default). The answer is
+/// the same either way (an "or" of two reads); only which one is asked
+/// first, and so how often the guards' lock is taken, differs.
+///
+/// From victory-tapin (fox2, `VICTORY_FILL_TITLE_FAST`): in its run
+/// 20261128-170821, 16,305 asks a frame, 97.8 % of them answered by "no
+/// shader's write landed there lately", each of which had first taken the
+/// guards' lock for the other question. Only with `VICTORY_FILL_TITLE=1`.
+fn fill_title_order(fast: bool, written_since_taken: impl FnOnce() -> bool, not_landed: impl FnOnce() -> bool) -> bool {
+    if fast { not_landed() || written_since_taken() } else { written_since_taken() || not_landed() }
+}
+
+/// `VICTORY_FILL_TITLE_FAST=1` ([`fill_title_order`]); off by default.
+fn fill_title_fast() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE_FAST").is_some_and(|v| v == "1"))
+}
+
+/// Since the start, with `VICTORY_FILL_TITLE=1`: small fills asked about in
+/// [`fill_is_titles`], and those that went on without waiting for flights.
+/// Read (per frame) by the telemetry CSV.
+pub(crate) static FILL_TITLE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod fill_title_order_tests {
+    use super::fill_title_order;
+
+    #[test]
+    fn the_fast_order_answers_the_same_and_skips_the_lock_when_nothing_landed() {
+        for written in [false, true] {
+            for not_landed in [false, true] {
+                let slow = fill_title_order(false, || written, || not_landed);
+                let fast = fill_title_order(true, || written, || not_landed);
+                assert_eq!(slow, fast, "written {written}, not landed {not_landed}");
+            }
+        }
+        let mut locked = false;
+        assert!(fill_title_order(
+            true,
+            || {
+                locked = true;
+                false
+            },
+            || true
+        ));
+        assert!(!locked, "the guards' question is not asked when nothing landed lately");
+    }
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -7205,6 +7268,32 @@ impl RelayBack {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
+/// For the telemetry CSV (B.8): what the submitting threads stood waiting
+/// for landings, per frame, read before [`late_line`] takes the same counts
+/// for the log (`load`, not `swap`: the log line keeps its figures). In
+/// order: settles; ms waiting in them; of that, for a synchronous
+/// submission or present, for title memory read (of which by a fill of
+/// upload memory, by a buffer copy or one at its place, by a texture), for
+/// lists in the air; then of the thread that lands flights, ms waiting for
+/// fetches of card copies' pieces and ms waiting for the card with nothing
+/// to land.
+fn settle_waits(frames: f64) -> [f64; 10] {
+    let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed) as f64;
+    let ms = |us: f64| us / 1000.0 / frames;
+    [
+        get(&LATE_STATS[1]) / frames,
+        ms(get(&LATE_STATS[12])),
+        ms(get(&LATE_WAITED[WHY_SYNC])),
+        ms(get(&LATE_WAITED[WHY_READ])),
+        ms(get(&READ_WAITED[READ_FILL])),
+        ms(get(&READ_WAITED[READ_BUFFER_COPY]) + get(&READ_WAITED[READ_COPY_PLACED])),
+        ms(get(&READ_WAITED[READ_TEXTURE])),
+        ms(get(&LATE_WAITED[WHY_MOST])),
+        ms(get(&RELAY_STATS[3])),
+        ms(get(&RELAY_STATS[2])),
+    ]
+}
+
 fn late_line(frames: f64) {
     if !late() {
         return;
@@ -16168,6 +16257,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let waits = settle_waits(frames);
         crate::telemetry::record(crate::telemetry::FrameWindow {
             frames: frame_count,
             rendered_fps: fps,
@@ -16187,6 +16277,7 @@ impl Meter {
             readback_ms: back_ms,
             readback_mb: back_mb,
             dropped_draws: dropped,
+            waits,
         });
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
