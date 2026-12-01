@@ -181,6 +181,25 @@ if "%V5B_B8%"=="1" set "V5B_B8_SET=--set VICTORY_GUARD_HOT=50 --set VICTORY_PLAC
 if "%V5B_B8%"=="2" set "V5B_B8_SET=--set VICTORY_GUARD_HOT=50 --set VICTORY_PLACED_READS=1 --set VICTORY_FILL_TITLE=1 --set VICTORY_FILL_TITLE_FAST=1"
 if defined V5B_WINDOWS_BAR_MB set "V5B_B8_SET=%V5B_B8_SET% --set VICTORY_WINDOWS_BAR_MB=%V5B_WINDOWS_BAR_MB%"
 
+rem B.9 (EXPERIMENTAL, empty unless V5B_B9 is set before a launcher: STABLE
+rem and DIAGNOSTIC's default mode do not change; none of these is in the
+rem shader cache key). Run 20261201-033748 (B.7): VRAM 7.0-7.15 GB against a
+rem 6.96 GB budget from 430 s on, texture blocks 2560 MB with 400-580 MB of
+rem holes, 145,141 textures let go, 17,565 waits for room.
+rem   V5B_B9=1  SLOT_EVICT_SAMPLED_KEEP=1  slot eviction keeps any texture a
+rem                              shader marked lately (B.9 switch, only fewer
+rem                              textures go). b_slot_sampled_kept counts it.
+rem   V5B_B9=2  1 + POOL_SMALL=1  textures of 64 KiB and less placed at 4 KiB,
+rem                              not 64 KiB, in the texture blocks (the base's
+rem                              switch; upstream turned it off on 2026-11-28:
+rem                              "trees flashed in and out"; measured upstream
+rem                              on Series S, 8 GB: ~800 MB less on the card).
+rem   V5B_B9=3  POOL_SMALL=1 alone.
+set "V5B_B9_SET="
+if "%V5B_B9%"=="1" set "V5B_B9_SET=--set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1"
+if "%V5B_B9%"=="2" set "V5B_B9_SET=--set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_POOL_SMALL=1"
+if "%V5B_B9%"=="3" set "V5B_B9_SET=--set VICTORY_POOL_SMALL=1"
+
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%I"

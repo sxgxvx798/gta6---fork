@@ -260,6 +260,7 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
     match openability(start, len) {
         Openability::Private => {}
         Openability::View { section, offset } => {
+            NOT_OPENABLE_BYTES[0].fetch_add(len, Ordering::Relaxed);
             STATS[4].fetch_add(1, Ordering::Relaxed);
             crate::residency::direct_refused(len, crate::residency::NoDirect::NotOpenable);
             if STATS[4].load(Ordering::Relaxed) <= 8 {
@@ -274,6 +275,7 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
             return None;
         }
         Openability::Refused(why) => {
+            NOT_OPENABLE_BYTES[not_openable_index(why)].fetch_add(len, Ordering::Relaxed);
             STATS[4].fetch_add(1, Ordering::Relaxed);
             crate::residency::direct_refused(len, crate::residency::NoDirect::NotOpenable);
             if STATS[4].load(Ordering::Relaxed) <= 8 {
@@ -312,6 +314,21 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
             }
             None
         }
+    }
+}
+
+/// B.9 (telemetry CSV): bytes the private stage ([`place_private`]) turned down without opening
+/// anything, since the start, by what the memory is: a view of one section run (a later stage's,
+/// `VICTORY_INPLACE_VIEW`), neither view nor private memory committed whole, view memory scattered
+/// over sections, view memory with holes. A range the view stage turned down first is counted
+/// here again when the private stage is asked too.
+pub(crate) static NOT_OPENABLE_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn not_openable_index(why: NotOpenable) -> usize {
+    match why {
+        NotOpenable::Unmapped => 1,
+        NotOpenable::Scattered => 2,
+        NotOpenable::Holes => 3,
     }
 }
 

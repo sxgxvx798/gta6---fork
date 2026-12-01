@@ -18,6 +18,11 @@
 //! submitting threads for landings (`b_settles` .. `b_relay_idle_ms`, the
 //! figures of the log's "submissions sent ahead" lines) and the small fills
 //! of `VICTORY_FILL_TITLE` (`b_fill_title_asked`, `b_fill_title_passed`).
+//! B.9 adds where textures are let go from and what comes back
+//! (`b_evict_*`, `b_slot_sampled_kept`), the widest free range of the
+//! texture blocks, the system-memory copies by why they have no card side
+//! (`b_sys_*`), and why title memory was not put in place (`b_direct_*`,
+//! `b_noopen_*`, MB since the start).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -80,11 +85,15 @@ b_card_copies_mb,b_windows_card_mb,b_arena_card_mb,b_windows_mapped_mb,b_mirror_
 b_sysmem_copies_mb,b_upload_chunks_mb,b_upload_other_mb,b_title_pages_mb,b_title_committed_mb,\
 b_pipelines_made,b_pipelines_loaded,b_returned_kept,b_direct_mb,\
 b_settles,b_settle_wait_ms,b_wait_sync_ms,b_wait_read_ms,b_wait_read_fill_ms,b_wait_read_copy_ms,b_wait_read_texture_ms,\
-b_wait_most_ms,b_relay_fetch_ms,b_relay_idle_ms,b_fill_title_asked,b_fill_title_passed\n";
+b_wait_most_ms,b_relay_fetch_ms,b_relay_idle_ms,b_fill_title_asked,b_fill_title_passed,\
+b_evict_slot,b_evict_streamed,b_evict_slot_back,b_evict_slot_back_fast,b_slot_sampled_kept,b_pool_widest_free_mb,\
+b_sys_budget_mb,b_sys_cap_mb,b_sys_not_eligible_mb,b_sys_view_copy_mb,b_sys_other_mb,\
+b_direct_not_open_mb,b_direct_cap_mb,b_direct_host_mb,\
+b_noopen_view_run_mb,b_noopen_unmapped_mb,b_noopen_scattered_mb,b_noopen_holes_mb\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 94;
+const COLUMNS: usize = 112;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -210,6 +219,20 @@ pub(crate) fn record(w: FrameWindow) {
         })
     };
     let waits = w.waits;
+    // B.9: where textures are let go from, and what came back after slot eviction.
+    let [evict_slot, evict_slot_back, evict_slot_back_fast] =
+        [0, 3, 4].map(|i| crate::resource::SLOT_EVICT[i].load(Ordering::Relaxed));
+    let evict_streamed = crate::resource::STREAMED_OUT[0].load(Ordering::Relaxed);
+    let sampled_kept = crate::descriptor::SAMPLED_KEPT.load(Ordering::Relaxed);
+    let pool_widest = crate::pool::texture_widest_free() / MIB;
+    // B.9: system-memory copies by reason (order of `residency::Fallback`), MB alive.
+    let sys = crate::residency::fallback_live_by_reason().map(|b| b / MIB);
+    let [sys_switch_off, sys_not_eligible, sys_host, sys_budget, sys_cap, sys_failed, sys_view_copy] = sys;
+    let sys_other = sys_switch_off + sys_host + sys_failed;
+    // B.9: why title memory was not put in place, MB since the start.
+    let [direct_not_open, direct_cap, direct_refused, direct_unavailable] =
+        crate::residency::direct_refused_bytes().map(|b| b / MIB);
+    let noopen = crate::inplace::NOT_OPENABLE_BYTES.each_ref().map(|b| b.load(Ordering::Relaxed) / MIB);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -262,7 +285,8 @@ pub(crate) fn record(w: FrameWindow) {
          ,,,,,,,,\
          {},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-         {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1}",
+         {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -342,6 +366,24 @@ pub(crate) fn record(w: FrameWindow) {
         waits[9],
         fill_asked,
         fill_passed,
+        evict_slot,
+        evict_streamed,
+        evict_slot_back,
+        evict_slot_back_fast,
+        sampled_kept,
+        pool_widest,
+        sys_budget,
+        sys_cap,
+        sys_not_eligible,
+        sys_view_copy,
+        sys_other,
+        direct_not_open,
+        direct_cap,
+        direct_refused + direct_unavailable,
+        noopen[0],
+        noopen[1],
+        noopen[2],
+        noopen[3],
     );
     let _ = state.writer.flush();
 }
@@ -366,5 +408,8 @@ mod tests {
         assert_eq!(names[82], "b_settles");
         assert_eq!(names[91], "b_relay_idle_ms");
         assert_eq!(names[93], "b_fill_title_passed");
+        assert_eq!(names[94], "b_evict_slot");
+        assert_eq!(names[100], "b_sys_budget_mb");
+        assert_eq!(names[111], "b_noopen_holes_mb");
     }
 }

@@ -2145,6 +2145,32 @@ pub(crate) struct EvictionSlot {
     pub(crate) key: u64,
 }
 
+/// Whether slot eviction keeps every texture a shader marked since its cutoff
+/// (`VICTORY_SLOT_EVICT_SAMPLED_KEEP=1`; off by default), whatever slots show
+/// it (B.9).
+///
+/// [`evictable_slots`] reads the shaders' marks (`crate::sampled`,
+/// `VICTORY_SAMPLED_MARKS`, on in the launcher) of every slot it finds, but
+/// heeds them only for slots picked by index. A texture whose slots are all a
+/// draw's to make again is kept by its tables' stamps alone. With the switch
+/// a mark since the cutoff keeps it too: a second witness of use, so that
+/// nothing a shader read lately is put back to waiting (RTX 5060 laptop, run
+/// 20261201-033748: 145,141 let go and 43,067 back in 16.7 minutes, the
+/// player white at times). Unknown marks (none read yet) count as marked.
+/// Only fewer textures are let go; none is let go that was not before.
+/// [`SAMPLED_KEPT`] says whether it ever decided anything: 0 in a run means
+/// the stamps had already kept every texture shaders read.
+#[cfg(windows)]
+pub(crate) fn sampled_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EVICT_SAMPLED_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: textures [`sampled_keep`] kept from slot eviction (at the
+/// look, and at the second look of a look aside).
+#[cfg(windows)]
+pub(crate) static SAMPLED_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
 /// pointer to title texture), those shown only by title slots a draw makes
 /// again by itself (`HostHeap::slots_showing`), with their descriptor identities.
@@ -2208,8 +2234,17 @@ pub(crate) fn evictable_slots(
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
     let trusted = crate::sampled::evict_on();
+    let keep_sampled = sampled_keep();
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        let evictable =
+            !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw));
+        // B.9: a texture any of whose slots shaders marked since the cutoff stays, whatever its
+        // tables' stamps say (`VICTORY_SLOT_EVICT_SAMPLED_KEEP=1`).
+        if evictable && keep_sampled && sampled.contains(raw) {
+            SAMPLED_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        evictable
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
@@ -2230,6 +2265,11 @@ pub(crate) fn evictable_slots(
 pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64) -> bool {
     let indexed = slots.iter().any(|slot| slot.indexed);
     if indexed && !crate::sampled::evict_on() {
+        return false;
+    }
+    // B.9: marked by a shader since the look aside chose it: it stays (`VICTORY_SLOT_EVICT_SAMPLED_KEEP=1`).
+    if sampled_keep() && slots.iter().any(|slot| crate::sampled::sampled_since(slot.index, cutoff).unwrap_or(true)) {
+        SAMPLED_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
     // (The heaps stay while the lock is held: `mirror`.)

@@ -106,6 +106,7 @@ cargo build --release --bin victory
 
 Заезды 1 декабря и что из них следует: [B5_RUNS_AND_LIMITS.md](B5_RUNS_AND_LIMITS.md).
 Разбор CPU submit, readback и windows_mapped (B.8), профиль `PLAY_B_EXPERIMENTAL_CPU.cmd` и новые колонки CSV: [B8_CPU_AND_READBACK_AUDIT.md](B8_CPU_AND_READBACK_AUDIT.md).
+Разбор прогона B.7 (VRAM над бюджетом, белые текстуры, sysmem-копии), профиль `PLAY_B_EXPERIMENTAL_VRAM.cmd` и колонки B.9: [B9_VRAM_EVICTION_SYSMEM.md](B9_VRAM_EVICTION_SYSMEM.md).
 
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
@@ -114,5 +115,6 @@ cargo build --release --bin victory
 - B.5: `cargo check --workspace --tests` под Windows-таргетом и хеш `7ff85b12…` проверены после изменений.
   Тесты memguard прогнаны отдельной копией чистых функций на Linux: 6 из 6.
 - B.8: `cargo check --workspace --tests` под Windows-таргетом, EXIT 0, хеш `7ff85b12…`; тест порядка FILL_TITLE_FAST прогнан отдельной копией на Linux.
+- B.9: `cargo check --workspace --tests` под Windows-таргетом, EXIT 0, хеш `7ff85b12…`.
 - **Не проверено:** `cargo test` целиком (нужен Windows), сборка exe, заезды с B.5.
 - Заезды B.4 STABLE (1 декабря): 8,3–8,6 rendered fps против 10,9 у V4. Разбор в B5_RUNS_AND_LIMITS.md.

@@ -630,6 +630,13 @@ pub(crate) fn fallback_live_bytes() -> u64 {
     bytes
 }
 
+/// B.9 (telemetry CSV): bytes of the copies alive now whose GPU-visible side is system memory,
+/// by why they have no device-local side: switch off, not eligible, host unavailable, budget,
+/// cap, allocation failed, a view's own copy (the order of `Fallback::index`).
+pub(crate) fn fallback_live_by_reason() -> [u64; FALLBACKS] {
+    std::array::from_fn(|i| FALLBACK_LIVE[i][1].load(Ordering::Relaxed))
+}
+
 /// Such a copy went.
 pub(crate) fn fallback_freed(bytes: u64, why: Fallback) {
     if bytes == 0 {
@@ -706,6 +713,12 @@ impl NoDirect {
 static NO_DIRECT_TOTAL: [[AtomicU64; 2]; NO_DIRECT] = [const { [const { AtomicU64::new(0) }; 2] }; NO_DIRECT];
 
 /// A copy asked for direct backing and was refused: count it and its bytes with the reason.
+/// B.9 (telemetry CSV): bytes of direct-backing asks refused since the start, by reason: not
+/// openable, over the cap, refused by the host, host unavailable (the order of `NoDirect::index`).
+pub(crate) fn direct_refused_bytes() -> [u64; NO_DIRECT] {
+    std::array::from_fn(|i| NO_DIRECT_TOTAL[i][1].load(Ordering::Relaxed))
+}
+
 pub(crate) fn direct_refused(bytes: u64, why: NoDirect) {
     let slot = &NO_DIRECT_TOTAL[why.index()];
     slot[0].fetch_add(1, Ordering::Relaxed);
