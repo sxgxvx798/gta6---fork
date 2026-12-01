@@ -29,7 +29,22 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Console addresses lie below this; everything the host allocates, above.
+///
+/// B.14: not so on Windows. The host's heaps, the driver's and our own allocations come from the
+/// bottom of the address space too, below 1 TiB: B.12 run 071406 found 19,728 MB private
+/// "at console addresses" and 0 MB at host ones while the process heaps alone held 4,741 MB.
+/// The split by this line is kept for the walk's line (as "below 1 TiB" and "above"); the CSV
+/// tells the title's own memory by its counters instead (`crate::TITLE_MEMORY`: physical pages
+/// and what it committed through `XMemVirtualAlloc`), see [`title_host_split`].
 const HOST: usize = 1 << 40;
+
+/// B.14: the private bytes `private` split into the title's own (`title_pages` it holds and
+/// `title_committed` through `XMemVirtualAlloc`, at most `private`) and the rest (the layer, the
+/// driver, the system's libraries), with no walk.
+pub(crate) fn title_host_split(private: u64, title_pages: u64, title_committed: u64) -> [u64; 2] {
+    let title = title_pages.saturating_add(title_committed).min(private);
+    [title, private - title]
+}
 /// The regions at host addresses named in the line, largest first.
 const BIGGEST: usize = 4;
 
@@ -56,8 +71,10 @@ pub(crate) fn census_parts() -> [u64; 12] {
     LAST.each_ref().map(|v| v.load(Relaxed))
 }
 
-/// B.12: mimalloc's own committed bytes now and at its peak (its operating-system counter,
-/// kept in every build; 0 with `VICTORY_ALLOCATOR=system`, which leaves it unused).
+/// B.12: what `mi_process_info` says is committed now and at its peak. B.14: that is the
+/// process's commit (the system's figure, `PagefileUsage`), not mimalloc's own: B.12 and B.13 runs
+/// show `b_mi_commit_mb` equal to `proc_private_mb` row by row, with `VICTORY_ALLOCATOR=system`
+/// too. Kept for the CSV's order; read it as the process's commit.
 pub(crate) fn mimalloc_commit() -> [u64; 2] {
     unsafe extern "C" {
         fn mi_process_info(
@@ -241,12 +258,32 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+/// Whether the address space is walked at all (`VICTORY_PROCMEM_WALK=1`; RTX 5060 low-memory
+/// fork, B.14: off, so neither the line nor the CSV's `b_pm_*` walk figures are made).
+///
+/// Why: the walk (`VirtualQuery` over the whole address space, region by region) took 1,134 to
+/// 1,603 ms every five seconds in B.13 run 074818 (`b_pm_walk_ms`) on the thread of its own; it
+/// reads the process's address-space bookkeeping, which the title's mapping and committing (and
+/// the page faults of every thread) take too. With `VICTORY_PROCESS_HEAPS=1` (B.12 run 071406)
+/// the heaps' summaries took their locks besides: the submitting thread waited up to 1,405 ms
+/// (`cpu_submit_ms` max). The title's and the layer's shares are told by counters instead (the
+/// telemetry CSV's `b_title_*`, `b_host_*`), which need no walk.
+fn walk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| walk_asked(std::env::var_os("VICTORY_PROCMEM_WALK").as_deref()))
+}
+
+/// [`walk_on`] from the switch's value (`None`: unset).
+fn walk_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    if !on() || !walk_on() || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
@@ -356,6 +393,28 @@ fn log() {
         mb(private.saturating_sub(found)),
         if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod b14_tests {
+    use super::{title_host_split, walk_asked};
+
+    /// B.14: the walk only when asked (`VICTORY_PROCMEM_WALK=1`).
+    #[test]
+    fn the_walk_is_off_unless_asked() {
+        assert!(!walk_asked(None));
+        assert!(!walk_asked(Some(std::ffi::OsStr::new("0"))));
+        assert!(walk_asked(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    /// B.14: B.13 run 074818's figures: 20,721 MB private, the title's 4,679 MB of pages and
+    /// 3,088 MB committed; never more than all of it.
+    #[test]
+    fn the_title_and_the_rest_add_up() {
+        assert_eq!(title_host_split(20_721, 4_679, 3_088), [7_767, 12_954]);
+        assert_eq!(title_host_split(5_000, 4_679, 3_088), [5_000, 0]);
+        assert_eq!(title_host_split(0, 0, 0), [0, 0]);
+    }
 }
 
 #[cfg(test)]

@@ -271,22 +271,24 @@ rem                    waiting on the submitting thread").
 rem              WAIT_RESIDENT=textures  new plain buffers are not waited for
 rem                    to become resident; texture blocks still are (base
 rem                    switch; upstream PR #4644: stall seconds 36 -> 17 %%).
-rem              PROCESS_HEAPS=1  the process heaps' committed and kept-free
-rem                    bytes in the CSV (b_heaps_*; walks them every 5 s).
-rem   V5B_B12=2  RAM only: ALLOCATOR=system + INPLACE_SYNC_ONLY + PROCESS_HEAPS.
+rem              (B.14: no PROCESS_HEAPS any more. Its heap walk held the
+rem              submitting thread up to 1.4 s, b_pm_walk_ms 1.1-1.6 s.)
+rem   V5B_B12=2  RAM only: ALLOCATOR=system + INPLACE_SYNC_ONLY.
 rem   V5B_B12=3  CPU only: ASYNC_LAND + SUBMIT_SPLIT + OFF_LINE +
-rem              WAIT_RESIDENT=textures + PROCESS_HEAPS.
-rem   V5B_B12=4  X-ray only: PROCESS_HEAPS (B.11 as it is, the new columns).
+rem              WAIT_RESIDENT=textures.
+rem   V5B_B12=4  X-ray only, DIAGNOSTIC (slow): PROCESS_HEAPS=1 (the process
+rem              heaps' committed and kept-free bytes, b_heaps_*) +
+rem              PROCMEM_WALK=1 (the VirtualQuery walk, b_pm_*), both every 5 s.
 rem   V5B_MI_PURGE=1  mimalloc gives freed memory back at once
 rem              (MIMALLOC_PURGE_DELAY=0; its default here is 1000 ms). Only
 rem              with mimalloc, i.e. V5B_B12=3 or 4.
 set "V5B_B12_SET="
-if "%V5B_B12%"=="1" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
-if "%V5B_B12%"=="2" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_PROCESS_HEAPS=1"
-if "%V5B_B12%"=="3" set "V5B_B12_SET=--set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
-if "%V5B_B12%"=="4" set "V5B_B12_SET=--set VICTORY_PROCESS_HEAPS=1"
-if "%V5B_B12%"=="5" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_ASYNC_LAND=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
-rem   V5B_B12=5  (B.13's base) 1 without SUBMIT_SPLIT + OFF_LINE.
+if "%V5B_B12%"=="1" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures"
+if "%V5B_B12%"=="2" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1"
+if "%V5B_B12%"=="3" set "V5B_B12_SET=--set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures"
+if "%V5B_B12%"=="4" set "V5B_B12_SET=--set VICTORY_PROCESS_HEAPS=1 --set VICTORY_PROCMEM_WALK=1"
+if "%V5B_B12%"=="5" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_ASYNC_LAND=1 --set VICTORY_WAIT_RESIDENT=textures"
+rem   V5B_B12=5  (B.13's and B.14's base) 1 without SUBMIT_SPLIT + OFF_LINE.
 
 rem B.13 (EXPERIMENTAL, empty unless V5B_B13 is set before a launcher: STABLE,
 rem B.11, B.12 and DIAGNOSTIC's default mode do not change; none of these is in
@@ -332,6 +334,56 @@ if "%V5B_AHEAD%"=="1" set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_UPLOAD_AHEAD=1 
 if "%V5B_AHEAD%"=="2" set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_UPLOAD_AHEAD=1"
 if defined V5B_HEADROOM set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_ROOM_HEADROOM_MB=%V5B_HEADROOM%"
 if "%V5B_SPLIT%"=="1" set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1"
+
+rem B.14 (EXPERIMENTAL, empty unless V5B_B14 is set before a launcher: STABLE,
+rem B.11-B.13 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B14_PASS_ASIDE_VRAM_GUARD_AND_STANDINS.md.
+rem   V5B_B14=1  all of B.14:
+rem              TEXTURE_PASS_ASIDE=1  the texture pass's sort run on the
+rem                    "victory-textures" thread while the list records; the
+rem                    slots it could not finish are walked at the list's
+rem                    close and shown after their upload ran (ViceLite
+rem                    56e6d728e + 2ed0b62e0). B.13 run 074818: b_texpass_ms
+rem                    median 21.2 ms a frame on the recording thread.
+rem              SWEEP_PAUSE_GUARD_MB=384  no card-rule pause (and a running
+rem                    one ends) while the card uses more than budget - 384 MB
+rem                    (B.13 run 074818: 8 pauses, VRAM median 7,456 of 6,953).
+rem              SWEEP_KEEP_SMALL_KB=256  an idle texture of 256 KB or less is
+rem                    not let go by the sweep (particles, decals: square
+rem                    particles when they come back as the stand-in).
+rem              NEUTRAL_CLEAR=1  the stand-in for a view with alpha (RGBA8,
+rem                    BC2, BC3, BC7) is gray with alpha 0, not 0.5; other views
+rem                    keep the gray (V4's global NEUTRAL_ALPHA=0 flickered).
+rem   V5B_B14=2  ASIDE only.   V5B_B14=3  VRAM guard + KEEP_SMALL only.
+rem   V5B_B14=4  stand-in fixes only (KEEP_SMALL + NEUTRAL_CLEAR).
+rem   V5B_B14=5  nothing switched: the B.14 CSV columns alone.
+rem A/B switches (empty: off), for any launcher that adds V5B_B14_AB (it goes
+rem last on the command line, so these win over V5B_LIMITS and V5B_B14):
+rem   V5B_PASS_ASIDE=0        TEXTURE_PASS_ASIDE off again.
+rem   V5B_PAUSE_GUARD_MB=512  another guard (0: off).
+rem   V5B_KEEP_SMALL_KB=0     small idle textures go again (or another size).
+rem   V5B_NEUTRAL_CLEAR=0     the gray stand-in with alpha 0.5 for all.
+rem   V5B_STAGE_MB=128        texture uploads a frame (V5B_LIMITS: 96; base 128).
+rem   V5B_CATCHUP=1           3x texture uploads when 1024+ are due and there
+rem                           is room (V5B_LIMITS: 0).
+rem   V5B_SMALL_WHEN_FULL=0   no textures from their small levels when the
+rem                           card is full (they wait as the stand-in).
+rem   V5B_WINDOWS_BAR_MB=640  soft ReBAR windows limit (512/640; NOT 192: run
+rem                           081319, 7.6 fps, system memory +1.3 GB).
+rem   (V5B_KEEP_SHOWN=2 / 1 / checked: see the B.13 A/B above.)
+set "V5B_B14_SET="
+if "%V5B_B14%"=="1" set "V5B_B14_SET=--set VICTORY_TEXTURE_PASS_ASIDE=1 --set VICTORY_SWEEP_PAUSE_GUARD_MB=384 --set VICTORY_SWEEP_KEEP_SMALL_KB=256 --set VICTORY_NEUTRAL_CLEAR=1"
+if "%V5B_B14%"=="2" set "V5B_B14_SET=--set VICTORY_TEXTURE_PASS_ASIDE=1"
+if "%V5B_B14%"=="3" set "V5B_B14_SET=--set VICTORY_SWEEP_PAUSE_GUARD_MB=384 --set VICTORY_SWEEP_KEEP_SMALL_KB=256"
+if "%V5B_B14%"=="4" set "V5B_B14_SET=--set VICTORY_SWEEP_KEEP_SMALL_KB=256 --set VICTORY_NEUTRAL_CLEAR=1"
+set "V5B_B14_AB="
+if defined V5B_PASS_ASIDE set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_TEXTURE_PASS_ASIDE=%V5B_PASS_ASIDE%"
+if defined V5B_PAUSE_GUARD_MB set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_SWEEP_PAUSE_GUARD_MB=%V5B_PAUSE_GUARD_MB%"
+if defined V5B_KEEP_SMALL_KB set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_SWEEP_KEEP_SMALL_KB=%V5B_KEEP_SMALL_KB%"
+if defined V5B_NEUTRAL_CLEAR set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_NEUTRAL_CLEAR=%V5B_NEUTRAL_CLEAR%"
+if defined V5B_STAGE_MB set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_TEXTURE_STAGE_MB=%V5B_STAGE_MB%"
+if defined V5B_CATCHUP set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_TEXTURE_CATCHUP=%V5B_CATCHUP%"
+if defined V5B_SMALL_WHEN_FULL set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_SMALL_WHEN_FULL=%V5B_SMALL_WHEN_FULL%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

@@ -17,27 +17,35 @@ use super::*;
 pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 
 /// What is being found, until it is.
-pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
+pub(crate) struct Coming<T>(Mutex<Option<T>>, std::sync::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close (or submission).
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// B.14: the same for the texture pass's sorting (`crate::draw`, `VICTORY_TEXTURE_PASS_ASIDE`),
+/// since the start.
+pub(crate) static WAITED_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-impl Coming {
+impl<T> Coming<T> {
     /// What was found.
-    pub(crate) fn wait(&self) -> Vec<Refresh> {
+    pub(crate) fn wait(&self) -> T {
+        self.wait_counted(&WAITED, "a list waits for the heap's views")
+    }
+
+    /// [`Coming::wait`], its wait counted in `waited`, under `span`.
+    pub(crate) fn wait_counted(&self, waited: &std::sync::atomic::AtomicU64, span: &'static str) -> T {
         let began = std::time::Instant::now();
-        let _waiting = crate::timeline::span("a list waits for the heap's views");
+        let _waiting = crate::timeline::span(span);
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
-                WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                waited.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return found;
             }
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn found(&self, what: Vec<Refresh>) {
+    fn found(&self, what: T) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
         self.1.notify_all();
     }
@@ -52,41 +60,94 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// `work` begins on the thread for it, one after another; here and now if
 /// there is no such thread.
-pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
+pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming<Vec<Refresh>>> {
+    // (However it ends, the list that waits goes on.)
+    begin_with(Kind::Views, "beside: the heap's views", work, Vec::new)
+}
+
+/// [`begin`] for work of any kind (RTX 5060 low-memory fork, B.14, after ViceLite a059fdd51 and
+/// 2ed0b62e0): `work` runs on the thread for its kind, its result is had with
+/// [`Coming::wait_counted`], and a panic of it is `none`.
+pub(crate) fn begin_with<T: Send + 'static>(
+    kind: Kind,
+    span: &'static str,
+    work: impl FnOnce() -> T + Send + 'static,
+    none: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::Arc<Coming<T>> {
     let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
     let told = coming.clone();
     let job: Job = Box::new(move || {
-        // (However it ends, the list that waits goes on.)
-        let _aside = crate::timeline::span("beside: the heap's views");
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
+        let _aside = crate::timeline::span(span);
+        let found = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(found) => found,
+            Err(_) => none(),
+        };
         told.found(found);
     });
-    let thread = THREAD.get_or_init(|| {
-        let (send, jobs) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("victory-aside".into())
-            .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-aside");
-                // (The submitting thread waits for its pass at the lists' close.)
-                let mut priority = crate::cores::Priority::new();
-                jobs.into_iter().for_each(|job| {
-                    priority.keep();
-                    job()
+    enqueue(kind, job);
+    coming
+}
+
+/// The kinds of work, each on a thread of its own: the texture pass (`crate::draw`,
+/// `VICTORY_TEXTURE_PASS_ASIDE`) must not wait behind the pass over the heap's buffer views; both
+/// are waited for at the same list's close.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Kind {
+    /// The pass over the heap's buffer views ([`begin`]).
+    Views,
+    /// The frame's texture pass.
+    Textures,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Views => "victory-aside",
+            Kind::Textures => "victory-textures",
+        }
+    }
+}
+
+/// `job` begins on the thread for its kind, one after another; here and now if there is no such
+/// thread.
+fn enqueue(kind: Kind, job: Job) {
+    static THREADS: Mutex<Vec<(Kind, std::sync::mpsc::Sender<Job>)>> = Mutex::new(Vec::new());
+    let thread = {
+        let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, send)) = threads.iter().find(|(k, _)| *k == kind) {
+            Some(send.clone())
+        } else {
+            let (send, jobs) = std::sync::mpsc::channel::<Job>();
+            let name = kind.name();
+            let spawned = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    crate::cores::keep_on_fast_cores(name);
+                    // (The submitting thread waits for its pass at the lists' close.)
+                    let mut priority = crate::cores::Priority::new();
+                    jobs.into_iter().for_each(|job| {
+                        priority.keep();
+                        job()
+                    })
                 })
-            })
-            .ok()
-            .map(|_| Mutex::new(send))
-    });
+                .ok();
+            if spawned.is_some() {
+                threads.push((kind, send.clone()));
+            }
+            spawned.map(|_| send)
+        }
+    };
     match thread {
         Some(send) => {
-            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
-                (job.0)();
+            // A thread that ended: its work is done where it stands, and the next of the kind
+            // gets a thread again.
+            if let Err(std::sync::mpsc::SendError(job)) = send.send(job) {
+                THREADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != kind);
+                job();
             }
         }
         None => job(),
     }
-    coming
 }
 
 #[cfg(test)]
@@ -105,5 +166,22 @@ mod tests {
         assert!(coming.wait().is_empty());
         assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
         assert!(begin(Vec::new).wait().is_empty());
+    }
+
+    /// B.14: work of another kind runs on its own thread and is not held up behind the views'.
+    #[test]
+    fn the_texture_kind_does_not_wait_behind_the_views() {
+        static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let views = begin(move || {
+            let _ = wait.recv();
+            Vec::new()
+        });
+        let textures = begin_with(Kind::Textures, "test", || vec![(7u32, 9u64)], Vec::new);
+        assert_eq!(textures.wait_counted(&WAITED, "test"), vec![(7, 9)]);
+        go.send(()).unwrap();
+        assert!(views.wait().is_empty());
+        let panicked = begin_with(Kind::Textures, "test", || -> Vec<(u32, u64)> { panic!("a panic of the work") }, Vec::new);
+        assert!(panicked.wait_counted(&WAITED, "test").is_empty());
     }
 }

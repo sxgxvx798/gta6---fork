@@ -3511,6 +3511,12 @@ pub(crate) fn let_go_idle() {
     let card_pressured = flush == 0 && (card_rule.1 != u64::MAX || card_rule.0 < 60_000);
     let paused = capped && card_pressured && {
         let mut b = CARD_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+        // B.14 (`VICTORY_SWEEP_PAUSE_GUARD_MB`): no pause, and a pause ends, while the card's use
+        // is within the guard of its budget.
+        let tight = memory.is_some_and(|[budget, used, ..]| pause_blocked(budget, used, pause_guard_bytes()));
+        if tight {
+            CAPPED[C_GUARDED].fetch_add(1, Relaxed);
+        }
         let (paused, began) = card_backoff_weighed(
             &mut b,
             crate::host::now_ms(),
@@ -3519,6 +3525,7 @@ pub(crate) fn let_go_idle() {
             capped_back_share(),
             capped_pause_ms(),
         );
+        let paused = paused && !guard_ends_pause(&mut b, tight);
         drop(b);
         if let Some((went, came)) = began {
             CAPPED[C_PAUSES].fetch_add(1, Relaxed);
@@ -3796,6 +3803,18 @@ pub(crate) fn let_go_idle() {
             } else {
                 true
             };
+            // B.14 (`VICTORY_SWEEP_KEEP_SMALL_KB`): small textures stay on the card whatever its
+            // rule says; not under a flush, nor the PC's rule for streamed-out memory.
+            let idle = if idle
+                && flush == 0
+                && !unmapped_only
+                && kept_small(made.as_ref().map(|(host, _)| host.bytes), keep_small_bytes())
+            {
+                SMALL_KEPT.fetch_add(1, Relaxed);
+                false
+            } else {
+                idle
+            };
             if idle {
                 let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else { continue };
@@ -4060,6 +4079,45 @@ fn back_window_ms(seconds: Option<u64>) -> u64 {
     seconds.map_or(10, |s| s.clamp(5, 600)) * 1000
 }
 
+/// `VICTORY_SWEEP_PAUSE_GUARD_MB` (RTX 5060 low-memory fork, B.14; unset or 0: off, as before;
+/// up to 2048): the card's rule does not pause, and a pause ends at once, while the card's use as
+/// the system counts it (DXGI) is above its budget less this many MB.
+///
+/// Why (B.13 run 074818, `VICTORY_SWEEP_CAPPED_BACK_S=60`): 8 pauses of 60 s; the use rose to
+/// 7,456 MB (median) and 7,714 MB of a 6,953 MB budget, Streamline warned 9,813 times that it was
+/// over, and no small copy of a texture could be made past 97 % (`b_small_refused_full`). With
+/// `VICTORY_WINDOWS_BAR_MB=192` (run 081319) 7 pauses still let it reach 7,448 MB. A pause is for
+/// a card with room to spare: while the card is full the rule must go on.
+#[cfg(windows)]
+fn pause_guard_bytes() -> Option<u64> {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SWEEP_PAUSE_GUARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())?;
+        let mb = mb.min(2048);
+        (mb > 0).then(|| {
+            tracing::info!(mb, "the card's rule never pauses within this of the card's budget (VICTORY_SWEEP_PAUSE_GUARD_MB)");
+            mb << 20
+        })
+    })
+}
+
+/// Whether a card with `used` of `budget` in use is too full for the rule to pause, by the guard
+/// ([`pause_guard_bytes`]; `None`: never).
+#[cfg(any(windows, test))]
+fn pause_blocked(budget: u64, used: u64, guard: Option<u64>) -> bool {
+    guard.is_some_and(|guard| used > budget.saturating_sub(guard))
+}
+
+/// A pause `p` is in ends now when `tight` ([`pause_blocked`]); whether it did.
+#[cfg(any(windows, test))]
+fn guard_ends_pause(p: &mut CardBackoff, tight: bool) -> bool {
+    if tight && p.paused_until != 0 {
+        p.paused_until = 0;
+        return true;
+    }
+    tight
+}
+
 /// How long it pauses (`VICTORY_SWEEP_CAPPED_PAUSE_S`, 60; 5 to 900), ms.
 #[cfg(windows)]
 fn capped_pause_ms() -> u64 {
@@ -4186,7 +4244,7 @@ fn card_backoff_weighed(
 /// bytes, those back within 10 s and their bytes, looks the rule paused, pauses, looks capped,
 /// looks with the aim out of reach, copies passed by as back from it lately.
 #[cfg(windows)]
-pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 #[cfg(windows)]
 pub(crate) const C_LET_GO: usize = 0;
 #[cfg(windows)]
@@ -4208,6 +4266,9 @@ pub(crate) const C_PROTECTED: usize = 8;
 /// B.13: copies the card's rule let go that were made again, however late.
 #[cfg(windows)]
 pub(crate) const C_BACK_ANY: usize = 9;
+/// B.14: looks of the rule with the card too full to pause ([`pause_guard_bytes`]).
+#[cfg(windows)]
+pub(crate) const C_GUARDED: usize = 10;
 
 /// `VICTORY_SWEEP_HELD_GRACE_S` (B.11; unset or 0: off, as before; up to 120), ms: a copy seen
 /// held by a list or a slot, or named by a title slot's write (one written with a view of it, or
@@ -4247,6 +4308,37 @@ fn tenths_between(then: u64, now: u64) -> u64 {
 fn held_lately(held: u64, now: u64, grace_ms: u64, frames: u64) -> bool {
     grace_ms != 0 && held != 0 && ((now >> 32).saturating_sub(held >> 32) < frames || tenths_between(held, now) * 100 < grace_ms)
 }
+
+/// `VICTORY_SWEEP_KEEP_SMALL_KB` (RTX 5060 low-memory fork, B.14; unset or 0: off, as before; up
+/// to 4096): a host copy of a texture of at most this many KiB is never let go by the idle sweep
+/// for the card's sake (it still goes under a flush, and when its memory was streamed out).
+///
+/// Why (B.13 runs 074818 and 081319, by eye): square particles (dust behind wheels, a fire
+/// engine's water). Their textures are small and drawn now and then; idle past the rule's time
+/// they were let go, and the next time the effect played its slot showed the stand-in, a gray
+/// texel of alpha 0.5 over the whole quad, until the texture was made and uploaded again. Small
+/// textures give the card little back: 256 KiB is a 512x512 BC3 texture without its levels.
+#[cfg(windows)]
+fn keep_small_bytes() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let kb = std::env::var("VICTORY_SWEEP_KEEP_SMALL_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |k| k.min(4096));
+        if kb > 0 {
+            tracing::info!(kb, "textures this small are not let go for the card's sake (VICTORY_SWEEP_KEEP_SMALL_KB)");
+        }
+        kb << 10
+    })
+}
+
+/// Whether a copy of `bytes` (`None`: none made) stays by [`keep_small_bytes`] (`most`; 0: off).
+#[cfg(any(windows, test))]
+fn kept_small(bytes: Option<u64>, most: u64) -> bool {
+    most > 0 && bytes.is_some_and(|b| b <= most)
+}
+
+/// Small copies the idle sweep passed by ([`keep_small_bytes`]), since the start.
+#[cfg(windows)]
+pub(crate) static SMALL_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Copies the idle sweep passed by as held lately ([`held_grace_ms`]), since the start.
 #[cfg(windows)]
@@ -9586,6 +9678,38 @@ float4 lit() : SV_Target { return 1.0; }
         };
         assert_eq!(weigh(29), (false, None), "10 s: under 3 %");
         assert_eq!(weigh(29 + 430), (true, Some((2_040, 459))), "60 s: over 3 %");
+    }
+
+    /// B.14 (`VICTORY_SWEEP_PAUSE_GUARD_MB=384`): B.13 run 074818's budget, 6,953 MB; at 6,500
+    /// MB the rule may pause, at 6,600 (within 384 MB) it may not, and a pause under way ends.
+    #[test]
+    fn no_pause_near_the_budget() {
+        use super::{CardBackoff, card_backoff_weighed, guard_ends_pause, pause_blocked};
+        const MB: u64 = 1 << 20;
+        let budget = 6_953 * MB;
+        assert!(!pause_blocked(budget, 7_714 * MB, None), "unset: as before");
+        assert!(!pause_blocked(budget, 6_500 * MB, Some(384 * MB)));
+        assert!(pause_blocked(budget, 6_600 * MB, Some(384 * MB)));
+        assert!(pause_blocked(budget, 7_456 * MB, Some(384 * MB)));
+        // A pause begun with room, then the card fills.
+        let mut b = CardBackoff::default();
+        let _ = card_backoff_weighed(&mut b, 1_000, (0, 0), None, 3, 60_000);
+        let (paused, _) = card_backoff_weighed(&mut b, 21_000, (100, 50), None, 3, 60_000);
+        assert!(paused && !guard_ends_pause(&mut b, false));
+        assert!(guard_ends_pause(&mut b, true), "ends at once");
+        assert_eq!(b.paused_until, 0);
+        let (paused, _) = card_backoff_weighed(&mut b, 22_000, (100, 50), None, 3, 60_000);
+        assert!(!paused, "and stays ended");
+    }
+
+    /// B.14 (`VICTORY_SWEEP_KEEP_SMALL_KB`): off unless set; the size is inclusive.
+    #[test]
+    fn small_copies_stay_only_when_asked() {
+        use super::kept_small;
+        assert!(!kept_small(Some(1024), 0));
+        assert!(kept_small(Some(256 << 10), 256 << 10));
+        assert!(!kept_small(Some((256 << 10) + 1), 256 << 10));
+        assert!(!kept_small(None, 256 << 10));
     }
 
     #[test]

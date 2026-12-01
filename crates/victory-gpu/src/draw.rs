@@ -1666,13 +1666,47 @@ pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(
 /// `VICTORY_TEXTURE_PASS_ASIDE`: 15-18 ms a frame there) this says what it costs here.
 pub(crate) static TEXTURE_PASS_TIME: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Adds the pass it was made at the entry of to [`TEXTURE_PASS_TIME`] as it is dropped.
-struct PassTimed(std::time::Instant);
+/// B.14: [`TEXTURE_PASS_TIME`] for the sorting on the thread for it
+/// (`VICTORY_TEXTURE_PASS_ASIDE`), off the recording threads.
+pub(crate) static TEXTURE_PASS_SORT_TIME: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// B.14: texture passes that stopped at their time (`VICTORY_TEXTURE_STAGE_MS`) and at their
+/// bytes (`VICTORY_TEXTURE_STAGE_MB`) with slots still due, since the start: whether the bytes a
+/// frame hold the uploads back.
+pub(crate) static TEXTURE_PASS_STOPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// B.14: slots the sorting aside left to the walk into the list, since the start.
+pub(crate) static TEXTURE_PASS_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the pass it was made at the entry of to its counters as it is dropped.
+struct PassTimed(std::time::Instant, &'static [AtomicU64; 3]);
 
 impl Drop for PassTimed {
     fn drop(&mut self) {
-        pass_time_add(&TEXTURE_PASS_TIME, self.0.elapsed().as_micros() as u64);
+        pass_time_add(self.1, self.0.elapsed().as_micros() as u64);
     }
+}
+
+/// B.14: [`TEXTURE_PASS_SORT_TIME`] since the last call, zeroed.
+pub(crate) fn take_texture_sort_time() -> [u64; 3] {
+    TEXTURE_PASS_SORT_TIME.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+/// How a texture pass walks ([`State::heap_textures_walk`]).
+enum Walk<'a> {
+    /// On the recording thread, into its list, as before.
+    Inline,
+    /// The sorting on the thread for it: no list; the slots that would record are noted here.
+    Sort(&'a mut Vec<(u32, u64)>),
+    /// Into the list, the slots the sorting noted.
+    Left(Vec<(u32, u64)>),
+}
+
+/// `VICTORY_TEXTURE_PASS_ASIDE=1` (off): [`State::heap_textures_aside`]. B.13 run 074818: the
+/// pass took 21.2 ms a frame (median; 31.8 at p95) on the recording thread that ran it
+/// (`b_texpass_ms`), 27.8 with `VICTORY_WINDOWS_BAR_MB=192`.
+fn texture_pass_aside() -> bool {
+    crate::asked_for!("VICTORY_TEXTURE_PASS_ASIDE")
 }
 
 fn pass_time_add(to: &[AtomicU64; 3], us: u64) {
@@ -3599,7 +3633,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        // B.14: the frame's own pass sorted aside (`VICTORY_TEXTURE_PASS_ASIDE=1`); an early run's
+        // and a bake's keep their budget and their thread.
+        if texture_pass_aside() && PASS_BUDGET.get().is_none() && !crate::texture::BAKING.get() {
+            Self::heap_textures_aside(list, heap, gpu);
+        } else {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4221,8 +4261,78 @@ impl State {
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-        mut sync: Option<&mut BakeSync>,
+        sync: Option<&mut BakeSync>,
     ) -> bool {
+        Self::heap_textures_walk(Some(list), heap, host, sync, Walk::Inline)
+    }
+
+    /// The frame's texture pass with its sorting on a thread of its own
+    /// (`VICTORY_TEXTURE_PASS_ASIDE=1`, [`texture_pass_aside`]; RTX 5060 low-memory fork, B.14,
+    /// after ViceLite 56e6d728e and 2ed0b62e0): walked there without a list ([`Walk::Sort`]),
+    /// which goes through every slot whose turn records nothing (unchanged, away, rechecked the
+    /// same, held for room, nothing to upload) and leaves the others due, noted; at the list's
+    /// close ([`HostList::textures_coming`]) just those are walked into the list ([`Walk::Left`]),
+    /// by the pass as it is. Both walks find the title's heap through
+    /// [`crate::descriptor::with_heap`] (gone: nothing done) and its host heap by the stride table
+    /// this list keeps (`gpu`).
+    ///
+    /// The slots the walk into the list makes show their texture only when the submission with
+    /// its upload has finished (as `VICTORY_SHOW_AFTER=1`, for these alone): the uploads are
+    /// recorded at the close, after the list's draws, which would otherwise read the slot's new
+    /// texture before its bytes are in. Meanwhile the slot shows what it showed, or the stand-in.
+    fn heap_textures_aside(list: &HostList, heap: &crate::descriptor::Heap, gpu: u64) {
+        let at = std::ptr::from_ref(heap) as usize;
+        let sorted = crate::host::aside::begin_with(
+            crate::host::aside::Kind::Textures,
+            "beside: the texture pass",
+            move || {
+                crate::descriptor::with_heap(at, |heap| {
+                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|host| {
+                        let mut left = Vec::new();
+                        let _ = Self::heap_textures_walk(None, heap, host, None, Walk::Sort(&mut left));
+                        left
+                    })
+                })
+                .flatten()
+                .unwrap_or_default()
+            },
+            // (A panic in the sorting: what it did not tell stays due for the next pass.)
+            Vec::new,
+        );
+        list.textures_coming(Box::new(move |list: Option<&HostList>| {
+            let left = sorted.wait_counted(&crate::host::aside::WAITED_TEXTURES, "a list's close waits for the texture pass");
+            TEXTURE_PASS_LEFT.fetch_add(left.len() as u64, Ordering::Relaxed);
+            // (A list reset or dropped unclosed: the slots stay due.)
+            let Some(list) = list else {
+                return;
+            };
+            if left.is_empty() {
+                return;
+            }
+            let _stage = crate::timeline::span("the heap pass: textures, recorded");
+            crate::descriptor::with_heap(at, |heap| {
+                if let Some(host) = heap.host().filter(|h| h.strides_gpu() == Some(gpu)) {
+                    let _ = Self::heap_textures_walk(Some(list), heap, host, None, Walk::Left(left));
+                }
+            });
+        }));
+    }
+
+    /// [`State::heap_textures`] by [`Walk`]: inline (`list` given), the sorting on the thread for
+    /// it (no list), or the slots it left (`list` given).
+    fn heap_textures_walk(
+        list: Option<&HostList>,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        mut sync: Option<&mut BakeSync>,
+        walk: Walk<'_>,
+    ) -> bool {
+        let aside = !matches!(walk, Walk::Inline);
+        let (mut sorted_out, left_in) = match walk {
+            Walk::Inline => (None, None),
+            Walk::Sort(out) => (Some(out), None),
+            Walk::Left(left) => (None, Some(left)),
+        };
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
@@ -4237,7 +4347,8 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         // B.13: the whole pass, on the thread that records (`b_texpass_*`), however it returns.
-        let _timed = PassTimed(std::time::Instant::now());
+        // B.14: the sorting aside is counted apart (`b_texpass_aside_ms`).
+        let _timed = PassTimed(std::time::Instant::now(), if sorted_out.is_some() { &TEXTURE_PASS_SORT_TIME } else { &TEXTURE_PASS_TIME });
         let entered = std::time::Instant::now();
         let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
@@ -4350,8 +4461,17 @@ impl State {
             before(0, || host.texture_slots_waiting(frame));
         }
         // (And what the queue knew of each, `known`: see `Tells`.)
-        let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        // B.14 (`VICTORY_TEXTURE_PASS_ASIDE`): the walk into the list takes what the sorting left
+        // (the queue would answer all of it again); nothing is known of them (their looks were
+        // had), and the census is the sorting's.
+        let left_walk = left_in.is_some();
+        let (mut due, mut known, census) = match left_in {
+            Some(left) => {
+                let n = left.len();
+                (left, vec![None; n], [0u64; 6])
+            }
+            None => before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 })),
+        };
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -4368,9 +4488,11 @@ impl State {
                 }
             });
         }
-        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-            count.store(now, Ordering::Relaxed);
+        if !left_walk {
+            HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+            for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+                count.store(now, Ordering::Relaxed);
+            }
         }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
@@ -4474,6 +4596,7 @@ impl State {
             let at_time = began.elapsed() > span;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                TEXTURE_PASS_STOPS[usize::from(!at_time)].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
             }
@@ -4792,10 +4915,11 @@ impl State {
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
+            // B.14: aside, as `VICTORY_SHOW_AFTER=1` ([`State::heap_textures_aside`]).
             let late = !shows_other
                 && !baking
                 && !sync_bake
-                && crate::descriptor::host::show_after()
+                && (crate::descriptor::host::show_after() || aside)
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
             let (view, upload_key) = timed(6, || {
                 if sync_bake {
@@ -4835,6 +4959,17 @@ impl State {
                     tells.tell(index, write, Told::Done(None));
                     continue;
                 }
+            };
+            // B.14 (`VICTORY_TEXTURE_PASS_ASIDE`): the sorting on the thread for it stops here,
+            // at the first line that records into the list (every use of the list in the pass is
+            // here or below). The slot is left due, noted, and the walk into the list at its
+            // close takes it from the top, by the pass as it is. What the walk did above for it
+            // (the view mirrored, a small copy made, the mapped bytes noted) is found done then.
+            let Some(list) = list else {
+                if let Some(out) = sorted_out.as_mut() {
+                    out.push((index, write));
+                }
+                continue;
             };
             // A view over a texture the host copied into takes its levels
             // from it first (`crate::texture::seed_later`).

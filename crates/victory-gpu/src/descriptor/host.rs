@@ -497,6 +497,11 @@ fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
 /// R8G8B8A8 0x80, every face of a cube filled.
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+    make_neutral_texel(kind, [0x80; 4])
+}
+
+/// [`make_neutral`] of one texel's bytes (R, G, B, A).
+fn make_neutral_texel(kind: Neutral, texel: [u8; 4]) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
         Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
@@ -509,7 +514,9 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        for at in (0..256).step_by(4) {
+            std::ptr::copy_nonoverlapping(texel.as_ptr(), data.add(at), 4);
+        }
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -661,10 +668,21 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             return None;
         }
     };
-    let (Some(texture), Some(host)) = (neutral_of(kind), host()) else {
+    // B.14 (`VICTORY_NEUTRAL_CLEAR`): alpha 0 for a 2D view that blends by its alpha.
+    let format = match view {
+        View::Shader(_, Some(desc)) => desc[0],
+        View::Placed(false, _, desc) => desc[0],
+        _ => 0,
+    };
+    let clear = kind == Neutral::Flat && neutral_clear() && format_has_alpha(format);
+    let texture = if clear { neutral_clear_of().or_else(|| neutral_of(kind)) } else { neutral_of(kind) };
+    let (Some(texture), Some(host)) = (texture, host()) else {
         null_for(view, at);
         return None;
     };
+    if clear {
+        NEUTRAL_CLEARED.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     NEUTRAL_KINDS[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -675,6 +693,92 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 /// kind ([`Neutral`]: 2D, 1D, 3D, cube). With `VICTORY_NEUTRAL_ALL_KINDS=0`
 /// the last three stay 0 (those slots get a null view, as before).
 pub(crate) static NEUTRAL_KINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// RTX 5060 low-memory fork, B.14: where slots were given a stand-in ([`NEUTRAL_WHY`]).
+pub(crate) mod why {
+    /// A slot written with a new record whose upload has not run (`show_later`).
+    pub(crate) const SHOW_LATER: usize = 0;
+    /// A slot made null again: its texture let go, gone or stale (`unmake`).
+    pub(crate) const UNMAKE: usize = 1;
+    /// While a texture's first upload runs (`unmake_neutral`).
+    pub(crate) const FIRST_UPLOAD: usize = 2;
+    /// A dynamic slot whose view could not be made (`make_at`).
+    pub(crate) const DYNAMIC: usize = 3;
+    /// A new texture while lists sent before it run (`VICTORY_SHOW_NEW_LATER`).
+    pub(crate) const NEW_LATER: usize = 4;
+    /// A slot left to wait for its view (`mirror`, later).
+    pub(crate) const WAITS: usize = 5;
+    /// A slot whose view could not be made now (`mirror`: no host texture yet, no room).
+    pub(crate) const NOT_MADE: usize = 6;
+    /// The places.
+    pub(crate) const N: usize = 7;
+    /// Added to a place: the slot got a null view instead (black: colour and alpha 0), for a
+    /// view of no kind the stand-in has.
+    pub(crate) const NULL: usize = N;
+}
+
+/// B.14: slots given the gray stand-in since the start by place ([`why`]), then those of each
+/// place that got a null view instead (`why::NULL + place`). Their sum's first half is
+/// `neutral_standins` (with [`NEUTRAL_KINDS`]).
+pub(crate) static NEUTRAL_WHY: [AtomicU64; 2 * why::N] = [const { AtomicU64::new(0) }; 2 * why::N];
+
+/// B.14: stand-ins given with alpha 0 ([`neutral_clear`]), since the start.
+pub(crate) static NEUTRAL_CLEARED: AtomicU64 = AtomicU64::new(0);
+
+/// [`neutral_for`], counted by `place` ([`NEUTRAL_WHY`]).
+fn neutral_because(place: usize, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let kept = neutral_for(view, at);
+    NEUTRAL_WHY[place + if kept.is_some() { 0 } else { why::NULL }].fetch_add(1, Ordering::Relaxed);
+    kept
+}
+
+/// `VICTORY_NEUTRAL_CLEAR=1` (RTX 5060 low-memory fork, B.14; off: as before): a 2D view whose
+/// format has an alpha channel to blend by (8-bit RGBA and BGRA, BC2, BC3, BC7) is given a
+/// stand-in of alpha 0 (gray 0x80 still), not 0x80. Others keep the gray one: a normal map's
+/// flat 0.5, a mask's half.
+///
+/// Why (B.13 runs, by eye): square particles. A particle's quad is blended by its texture's
+/// alpha; with the gray stand-in (alpha 0.5) the whole quad showed as a translucent gray square
+/// until the texture was there. With alpha 0 it shows nothing meanwhile; so does a cut-out
+/// (leaves, fences) tested against its alpha, briefly. Not for every view: V4 with the stand-in
+/// at alpha 0 everywhere (`NEUTRAL_ALPHA=0`, with `WC_BAR=1`) flickered whole screens, so masks
+/// and look-up textures of one or two channels keep the gray.
+fn neutral_clear() -> bool {
+    crate::asked_for!("VICTORY_NEUTRAL_CLEAR")
+}
+
+/// Whether a view of DXGI `format` blends by its alpha ([`neutral_clear`]).
+fn format_has_alpha(format: u32) -> bool {
+    // R8G8B8A8 UNORM/SRGB, BC2 UNORM/SRGB, BC3 UNORM/SRGB, B8G8R8A8 UNORM/SRGB, BC7 UNORM/SRGB.
+    matches!(format, 28 | 29 | 74 | 75 | 77 | 78 | 87 | 91 | 98 | 99)
+}
+
+#[cfg(test)]
+mod neutral_why_tests {
+    /// B.14: the places and their null counterparts do not overlap; only formats that blend by
+    /// alpha get the clear stand-in (`VICTORY_NEUTRAL_CLEAR`).
+    #[test]
+    fn places_and_alpha_formats() {
+        use super::{NEUTRAL_WHY, format_has_alpha, why};
+        let places = [why::SHOW_LATER, why::UNMAKE, why::FIRST_UPLOAD, why::DYNAMIC, why::NEW_LATER, why::WAITS, why::NOT_MADE];
+        assert_eq!(places.len(), why::N);
+        assert!(places.iter().enumerate().all(|(i, &p)| p == i));
+        assert_eq!(NEUTRAL_WHY.len(), why::NULL + why::N);
+        // BC3, BC7, RGBA8 sRGB: alpha. BC1, BC4, BC5, R8, R16G16B16A16 float: gray kept.
+        for format in [77, 78, 98, 99, 29, 28, 87, 91, 74, 75] {
+            assert!(format_has_alpha(format), "{format}");
+        }
+        for format in [71, 72, 80, 83, 61, 10, 0] {
+            assert!(!format_has_alpha(format), "{format}");
+        }
+    }
+}
+
+/// The gray stand-in of alpha 0 for 2D views ([`neutral_clear`]), made once.
+fn neutral_clear_of() -> Option<&'static ID3D12Resource> {
+    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEXTURE.get_or_init(|| make_neutral_texel(Neutral::Flat, [0x80, 0x80, 0x80, 0x00])).as_ref()
+}
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
@@ -4344,7 +4448,7 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
+                let kept = neutral_because(why::SHOW_LATER, &view, self.at(index));
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
@@ -4771,9 +4875,10 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) => neutral_because(why::UNMAKE, &view, self.at(index)),
             None => {
                 null_view(self.at(index));
+                NEUTRAL_WHY[why::NULL + why::UNMAKE].fetch_add(1, Ordering::Relaxed);
                 None
             }
         };
@@ -4796,9 +4901,10 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) => neutral_because(why::FIRST_UPLOAD, &view, self.at(index)),
             None => {
                 null_view(self.at(index));
+                NEUTRAL_WHY[why::NULL + why::FIRST_UPLOAD].fetch_add(1, Ordering::Relaxed);
                 None
             }
         };
@@ -5433,7 +5539,7 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let stand_in = if kept.is_none() {
-            neutral_for(view, self.at(index))
+            neutral_because(why::DYNAMIC, view, self.at(index))
         } else {
             None
         };
@@ -6132,7 +6238,7 @@ impl HostHeap {
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
-                    let kept = neutral_for(&view, self.at(index));
+                    let kept = neutral_because(why::NEW_LATER, &view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept);
@@ -6157,7 +6263,7 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.at(index))
+                neutral_because(if later { why::WAITS } else { why::NOT_MADE }, &view, self.at(index))
             } else {
                 None
             };

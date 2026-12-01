@@ -114,6 +114,8 @@ B.12: открытые PR апстрима (#4200-#4724) и диффы форк�
 
 B.13: вскрытие B.11 (run 064419): перелив VRAM от `ROOM_HEADROOM_MB=512`, замёрзшая пауза card rule (окно «вернулась» 10 s → `VICTORY_SWEEP_CAPPED_BACK_S`), путь `b_checked_neutral`, `WINDOW_GROW` на кадр позже; `TAKE_LEAN`/`ASK_SCRATCH`/`COPY_RUNS_WIDE` уже в базе; порты turing 8bc49a018 (`SEND_COPIED_RANGE`, `TAKE_SPLIT_FINE`, `REBAR_IDLE_MS`) и render-lab (`UPLOAD_AHEAD_UNGATED`, 32 MB); колонки `b_texpass_*`, `b_small_*`, 161 колонка; профиль `PLAY_B_EXPERIMENTAL_B13.cmd` с безопасными VRAM-дефолтами: [B13_B11_AUTOPSY_AND_CPU_COPY_SPEEDUPS.md](B13_B11_AUTOPSY_AND_CPU_COPY_SPEEDUPS.md).
 
+B.14: разбор прогонов B.12 071406, B.13 074818 и BAR=192 081319; RAM-рентген без тормозов (`PROCESS_HEAPS` только в `V5B_B12=4`, обход `VirtualQuery` за `VICTORY_PROCMEM_WALK=1`, деление тайтл/слой по счётчикам); страж паузы card rule у бюджета (`VICTORY_SWEEP_PAUSE_GUARD_MB`); заглушки по месту выдачи (`b_sw_*`), `VICTORY_NEUTRAL_CLEAR` и `VICTORY_SWEEP_KEEP_SMALL_KB` против квадратных партиклов; порт ViceLite `TEXTURE_PASS_ASIDE` (`VICTORY_TEXTURE_PASS_ASIDE`); 179 колонок; профиль `PLAY_B_EXPERIMENTAL_B14.cmd`: [B14_PASS_ASIDE_VRAM_GUARD_AND_STANDINS.md](B14_PASS_ASIDE_VRAM_GUARD_AND_STANDINS.md).
+
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
   `x86_64-pc-windows-msvc`. Предупреждения clippy есть только в строках базы, не в наших.

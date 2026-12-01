@@ -2329,7 +2329,11 @@ pub(crate) struct HostList {
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
-    coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming<Vec<aside::Refresh>>>)>>,
+    /// B.14: the texture pass's walk into this list of what its sorting on the thread for it left
+    /// (`crate::draw`, `VICTORY_TEXTURE_PASS_ASIDE`): made at the list's close (`Some`), or only
+    /// waited for when the list is reset or dropped unclosed (`None`).
+    coming_textures: Mutex<Option<Box<dyn FnOnce(Option<&HostList>) + Send>>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -2392,6 +2396,10 @@ static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        // B.14: a texture pass's sorting still running reads the title's heap: waited for.
+        if let Some(walk) = self.coming_textures.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            walk(None);
+        }
         crate::streamline::discard_pending(*self.upscale.get_mut());
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
@@ -8062,6 +8070,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                coming_textures: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -11299,6 +11308,9 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // B.14: the texture pass's slots its sorting left, recorded first, so that everything the
+        // close does after (indirect, textures back, the card budget) sees their steps.
+        self.take_coming_textures(true);
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
@@ -11351,6 +11363,25 @@ impl HostList {
         let at = self.deferred().copies.len();
         let coming = aside::begin(work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// B.14: `record` makes, on the recording thread at this list's close, what the texture
+    /// pass's sorting on the thread for it left to record (`crate::draw`,
+    /// `VICTORY_TEXTURE_PASS_ASIDE`). One still waiting is made first: the pass may run for each
+    /// of the title's heaps in one list.
+    pub(crate) fn textures_coming(&self, record: Box<dyn FnOnce(Option<&HostList>) + Send>) {
+        self.take_coming_textures(true);
+        *self.coming_textures.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+    }
+
+    /// The texture pass's walk still to come is made into the list (`record`), or only waited
+    /// for (a list reset or dropped unclosed: the heap it walks must not go meanwhile). Taken
+    /// under the lock and made outside it: it records into this list, which takes its locks.
+    fn take_coming_textures(&self, record: bool) {
+        let coming = self.coming_textures.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(walk) = coming {
+            walk(record.then_some(self));
+        }
     }
 
     /// The refreshes that were still to come are put among the steps: at the
@@ -11492,6 +11523,8 @@ impl HostList {
         if let Some((_, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() {
             coming.wait();
         }
+        // B.14: and the texture pass's sorting (a list reset unclosed: nothing recorded).
+        self.take_coming_textures(false);
         self.recycle_read_backs();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;

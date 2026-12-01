@@ -13,12 +13,12 @@ rem                    PR #4646), landed lists reset by the helper thread
 rem                    (ASYNC_LAND=1, PR #4396), next submission prepared while
 rem                    one is sent (SUBMIT_SPLIT=1 + OFF_LINE=1, PR #4654), no
 rem                    residency wait for plain buffers (WAIT_RESIDENT=textures,
-rem                    PR #4644), process heaps in the CSV (PROCESS_HEAPS=1);
+rem                    PR #4644) (B.14: no PROCESS_HEAPS, it held the submit thread);
 rem                    and B.11's set: V5B_B11=1, V5B_B10=1, V5B_B9=1, V5B_B8=1.
 rem   set V5B_B12=2    RAM only (ALLOCATOR + INPLACE_SYNC_ONLY).
 rem   set V5B_B12=3    CPU only (ASYNC_LAND + SUBMIT_SPLIT + OFF_LINE +
 rem                    WAIT_RESIDENT=textures).
-rem   set V5B_B12=4    X-ray only: B.11 as it is, with the new CSV columns.
+rem   set V5B_B12=4    X-ray only, slow: PROCESS_HEAPS=1 + PROCMEM_WALK=1.
 rem   set V5B_MI_PURGE=1  with 3 or 4: MIMALLOC_PURGE_DELAY=0.
 rem   set V5B_B10=3 / V5B_B11=2 / V5B_B8=0 as in PLAY_B_EXPERIMENTAL_B11.
 rem Nothing here is in the shader cache key: cache-v5b stays valid.

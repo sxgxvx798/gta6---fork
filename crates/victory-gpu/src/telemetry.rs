@@ -105,11 +105,14 @@ b_pm_private_mb,b_pm_title_private_mb,b_pm_title_mapped_mb,b_pm_host_private_mb,
 b_pm_biggest_host_mb,b_pm_no_address_mb,b_pm_walk_ms,b_shader_containers_mb,b_shaders_translated_mb,b_host_copies_mb,\
 b_xmem_heap_mb,b_heaps_committed_mb,b_heaps_free_kept_mb,b_mi_commit_mb,b_mi_peak_mb,b_heap_system,\
 b_windows_slot_mb,b_windows_held_mb,b_windows_touched_mb,b_async_landed,b_inplace_late_refused_mb,\
-b_texpass_ms,b_texpass_n,b_texpass_max_ms,b_card_pauses,b_card_back_any,b_checked_kept,b_small_made,b_small_refused_full\n";
+b_texpass_ms,b_texpass_n,b_texpass_max_ms,b_card_pauses,b_card_back_any,b_checked_kept,b_small_made,b_small_refused_full,\
+b_texpass_aside_ms,b_texpass_wait_ms,b_texpass_left,b_texpass_stop_time,b_texpass_stop_bytes,\
+b_sw_show_later,b_sw_unmake,b_sw_first_upload,b_sw_dynamic,b_sw_new_later,b_sw_waits,b_sw_not_made,b_sw_null,b_sw_cleared,\
+b_card_guarded,b_small_kept,b_title_own_mb,b_host_private_mb\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 161;
+const COLUMNS: usize = 179;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -301,6 +304,32 @@ pub(crate) fn record(w: FrameWindow) {
     let checked_kept = crate::descriptor::host::CHECKED[0].load(Ordering::Relaxed);
     let small_made = crate::resource::SMALL_COUNTS[0].load(Ordering::Relaxed);
     let small_refused_full = crate::resource::SMALL_WHY[8].load(Ordering::Relaxed);
+    // B.14: the texture pass's sorting aside (`VICTORY_TEXTURE_PASS_ASIDE`), ms a frame, and the
+    // lists' closes waiting for it, ms a frame; slots it left to the walk into the list; passes
+    // stopped at their time and at their bytes. Stand-ins by place (`descriptor::host::why`), null
+    // views instead of one (black), stand-ins of alpha 0 (`VICTORY_NEUTRAL_CLEAR`). The card rule's
+    // looks too full to pause (`VICTORY_SWEEP_PAUSE_GUARD_MB`), small copies kept
+    // (`VICTORY_SWEEP_KEEP_SMALL_KB`). The title's own memory by its counters and the rest of the
+    // private bytes (`procmem::title_host_split`): no walk. Counts since the start.
+    let frames = f64::from(w.frames.max(1));
+    let [sort_us, _, _] = crate::draw::take_texture_sort_time();
+    let texpass_aside_ms = sort_us as f64 / 1e3 / frames;
+    static WAITED_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let waited = crate::host::aside::WAITED_TEXTURES.load(Ordering::Relaxed);
+    let texpass_wait_ms = waited.saturating_sub(WAITED_BEFORE.swap(waited, Ordering::Relaxed)) as f64 / 1e3 / frames;
+    let texpass_left = crate::draw::TEXTURE_PASS_LEFT.load(Ordering::Relaxed);
+    let [stop_time, stop_bytes] = crate::draw::TEXTURE_PASS_STOPS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let sw = crate::descriptor::host::NEUTRAL_WHY.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let sw_null: u64 = sw[crate::descriptor::host::why::NULL..].iter().sum();
+    let sw_cleared = crate::descriptor::host::NEUTRAL_CLEARED.load(Ordering::Relaxed);
+    let card_guarded = crate::resource::CAPPED[crate::resource::C_GUARDED].load(Ordering::Relaxed);
+    let small_kept = crate::resource::SMALL_KEPT.load(Ordering::Relaxed);
+    let [title_own, host_private] = crate::procmem::title_host_split(
+        mem.proc_private_mb * MIB,
+        crate::TITLE_MEMORY[0].load(Ordering::Relaxed),
+        crate::TITLE_MEMORY[1].load(Ordering::Relaxed),
+    )
+    .map(|b| b / MIB);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -358,7 +387,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-         {:.2},{},{:.2},{},{},{},{},{}",
+         {:.2},{},{:.2},{},{},{},{},{},\
+         {:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -505,6 +535,24 @@ pub(crate) fn record(w: FrameWindow) {
         checked_kept,
         small_made,
         small_refused_full,
+        texpass_aside_ms,
+        texpass_wait_ms,
+        texpass_left,
+        stop_time,
+        stop_bytes,
+        sw[0],
+        sw[1],
+        sw[2],
+        sw[3],
+        sw[4],
+        sw[5],
+        sw[6],
+        sw_null,
+        sw_cleared,
+        card_guarded,
+        small_kept,
+        title_own,
+        host_private,
     );
     let _ = state.writer.flush();
 }
@@ -544,5 +592,10 @@ mod tests {
         assert_eq!(names[153], "b_texpass_ms");
         assert_eq!(names[156], "b_card_pauses");
         assert_eq!(names[160], "b_small_refused_full");
+        assert_eq!(names[161], "b_texpass_aside_ms");
+        assert_eq!(names[166], "b_sw_show_later");
+        assert_eq!(names[173], "b_sw_null");
+        assert_eq!(names[175], "b_card_guarded");
+        assert_eq!(names[178], "b_host_private_mb");
     }
 }
