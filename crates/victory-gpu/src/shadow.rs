@@ -567,6 +567,37 @@ pub(crate) fn window_parts() -> [u64; 4] {
     out
 }
 
+/// B.12 (telemetry CSV): of the windows outside buffers alive ([`LOOSE`]), the bytes of those a
+/// descriptor slot (or a list's command) holds the host buffer of, which the idle sweep
+/// ([`let_go_idle`]) cannot let go until the title writes the slot again; the bytes of those
+/// another holder than the table has (a list not yet reset, a pass over the heap); and, every
+/// tenth call (the last figure otherwise), the bytes of their pages ever copied from title
+/// memory (the rest of each window is zeroed memory nothing read).
+pub(crate) fn window_holds() -> [u64; 3] {
+    static TOUCHED: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let touch = CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(10);
+    let mut out = [0u64; 3];
+    let mut touched = 0u64;
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        if crate::host::references(&s.buffer) > 1 {
+            out[0] += s.len;
+        }
+        if Arc::strong_count(s) > 1 {
+            out[1] += s.len;
+        }
+        if touch {
+            let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
+            touched += (pages * PAGE as u64).min(s.len);
+        }
+    }
+    if touch {
+        TOUCHED.store(touched, Ordering::Relaxed);
+    }
+    out[2] = TOUCHED.load(Ordering::Relaxed);
+    out
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)

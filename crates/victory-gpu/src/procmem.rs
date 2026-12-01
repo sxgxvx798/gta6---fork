@@ -40,6 +40,45 @@ static HEAP_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// bytes they reserve; their committed part is in the census.
 static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// B.12 (RTX 5060 low-memory fork, telemetry CSV): the last walk's figures, in bytes, in the
+/// order of [`census_parts`]. Zero until the first walk (`VICTORY_PROCESS_MEMORY=0`: never).
+static LAST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// The last walk ([`log`], every five seconds): the private bytes the system counted then;
+/// private and mapped bytes at console addresses (the title's); private and mapped bytes at
+/// host addresses (the layer's heap, stacks, the driver; mapped without the pipeline
+/// library's file); images; the largest region at host addresses; shader containers' and
+/// translated shaders' bytes; the process heaps' committed and allocated bytes (only with
+/// `VICTORY_PROCESS_HEAPS=1`, else 0); and the walk's milliseconds. What the system counts
+/// as private and the walk finds at no address (private minus both private figures) is
+/// commit with no pages in our address space.
+pub(crate) fn census_parts() -> [u64; 12] {
+    LAST.each_ref().map(|v| v.load(Relaxed))
+}
+
+/// B.12: mimalloc's own committed bytes now and at its peak (its operating-system counter,
+/// kept in every build; 0 with `VICTORY_ALLOCATOR=system`, which leaves it unused).
+pub(crate) fn mimalloc_commit() -> [u64; 2] {
+    unsafe extern "C" {
+        fn mi_process_info(
+            elapsed_msecs: *mut usize,
+            user_msecs: *mut usize,
+            system_msecs: *mut usize,
+            current_rss: *mut usize,
+            peak_rss: *mut usize,
+            current_commit: *mut usize,
+            peak_commit: *mut usize,
+            page_faults: *mut usize,
+        );
+    }
+    let (mut current, mut peak) = (0usize, 0usize);
+    let none = std::ptr::null_mut();
+    // SAFETY: mimalloc (linked as the global allocator's library in every build) fills the
+    // two figures asked for and leaves the null ones alone.
+    unsafe { mi_process_info(none, none, none, none, none, &mut current, &mut peak, none) };
+    [current as u64, peak as u64]
+}
+
 /// An `XMemAlloc` block of `size` bytes was made (`made`) or freed.
 pub fn heap_block(size: usize, made: bool) {
     if made {
@@ -49,6 +88,11 @@ pub fn heap_block(size: usize, made: bool) {
         HEAP_BLOCKS[0].fetch_sub(1, Relaxed);
         HEAP_BLOCKS[1].fetch_sub(size as u64, Relaxed);
     }
+}
+
+/// B.12: the bytes of the title's `XMemAlloc` blocks alive (the layer's heap).
+pub(crate) fn xmem_heap_bytes() -> u64 {
+    HEAP_BLOCKS[1].load(Relaxed)
 }
 
 /// A section of physical pages of `bytes` bytes was made.
@@ -235,8 +279,27 @@ fn log() {
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
     let found = census.private[0] + census.mapped[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
-    let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
-        let (allocated, committed, n) = heaps();
+    let heap_sums = std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0").then(heaps);
+    for (at, v) in [
+        private,
+        census.private[0],
+        census.mapped[0],
+        census.private[1],
+        mapped_other,
+        census.image,
+        census.biggest.iter().map(|&(_, b, _)| b).max().unwrap_or(0),
+        shader_bytes,
+        translated_bytes,
+        heap_sums.map_or(0, |(_, committed, _)| committed),
+        heap_sums.map_or(0, |(allocated, _, _)| allocated),
+        walked.as_millis() as u64,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        LAST[at].store(v, Relaxed);
+    }
+    let heaps = if let Some((allocated, committed, n)) = heap_sums {
         format!(
             "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept)",
             mb(allocated),

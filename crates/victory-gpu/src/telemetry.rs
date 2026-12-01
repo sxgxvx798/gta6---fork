@@ -100,11 +100,15 @@ b_direct_not_open_mb,b_direct_cap_mb,b_direct_host_mb,\
 b_noopen_view_run_mb,b_noopen_unmapped_mb,b_noopen_scattered_mb,b_noopen_holes_mb,\
 b_evict_sweep,b_evict_sweep_mb,b_windows_n,b_windows_mb,b_windows_asked_mb,b_windows_grown,\
 b_room_line_mb,b_sweep_held_kept,b_card_let_go,b_card_back_10s,b_card_paused,b_card_unreachable,b_card_protected,\
-b_rewrite_sized,b_rewrite_kept,b_checked_neutral,b_grow_heap_remade,b_grow_table_remade\n";
+b_rewrite_sized,b_rewrite_kept,b_checked_neutral,b_grow_heap_remade,b_grow_table_remade,\
+b_pm_private_mb,b_pm_title_private_mb,b_pm_title_mapped_mb,b_pm_host_private_mb,b_pm_host_mapped_mb,b_pm_image_mb,\
+b_pm_biggest_host_mb,b_pm_no_address_mb,b_pm_walk_ms,b_shader_containers_mb,b_shaders_translated_mb,b_host_copies_mb,\
+b_xmem_heap_mb,b_heaps_committed_mb,b_heaps_free_kept_mb,b_mi_commit_mb,b_mi_peak_mb,b_heap_system,\
+b_windows_slot_mb,b_windows_held_mb,b_windows_touched_mb,b_async_landed,b_inplace_late_refused_mb\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 130;
+const COLUMNS: usize = 153;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -266,6 +270,23 @@ pub(crate) fn record(w: FrameWindow) {
     let rewrite_kept = crate::descriptor::host::REWRITTEN[4].load(Ordering::Relaxed);
     let checked_neutral = crate::descriptor::host::CHECKED[1].load(Ordering::Relaxed);
     let [grow_heap, grow_table] = [1, 2].map(|i| crate::shadow::GROWN[i].load(Ordering::Relaxed));
+    // B.12: the process's memory by address (the always-on `process memory:` line's walk, every
+    // five seconds, which `VICTORY_LOG=warn` hides), the layer's own holders that need no
+    // lock, the allocator, the windows by holder, and the B.12 switches' counts.
+    let pm = crate::procmem::census_parts();
+    let pm_no_address = pm[0].saturating_sub(pm[1] + pm[3]);
+    let [pm_private, pm_title_private, pm_title_mapped, pm_host_private, pm_host_mapped, pm_image, pm_biggest] =
+        [pm[0], pm[1], pm[2], pm[3], pm[4], pm[5], pm[6]].map(|b| b / MIB);
+    let [shader_containers, shaders_translated] = [pm[7], pm[8]].map(|b| b / MIB);
+    let [heaps_committed, heaps_free_kept] = [pm[9] / MIB, pm[9].saturating_sub(pm[10]) / MIB];
+    let pm_walk_ms = pm[11];
+    let host_copies = crate::shadow::live_copies()[1] / MIB;
+    let xmem_heap = crate::procmem::xmem_heap_bytes() / MIB;
+    let [mi_commit, mi_peak] = crate::procmem::mimalloc_commit().map(|b| b / MIB);
+    let heap_system = u8::from(crate::heap_is_system());
+    let [windows_slot, windows_held, windows_touched] = crate::shadow::window_holds().map(|b| b / MIB);
+    let async_landed = crate::host::ASYNC_LANDED.load(Ordering::Relaxed);
+    let inplace_late_refused = crate::inplace::LATE_REFUSED[1].load(Ordering::Relaxed) / MIB;
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -321,7 +342,8 @@ pub(crate) fn record(w: FrameWindow) {
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -437,6 +459,29 @@ pub(crate) fn record(w: FrameWindow) {
         checked_neutral,
         grow_heap,
         grow_table,
+        pm_private,
+        pm_title_private,
+        pm_title_mapped,
+        pm_host_private,
+        pm_host_mapped,
+        pm_image,
+        pm_biggest,
+        pm_no_address / MIB,
+        pm_walk_ms,
+        shader_containers,
+        shaders_translated,
+        host_copies,
+        xmem_heap,
+        heaps_committed,
+        heaps_free_kept,
+        mi_commit,
+        mi_peak,
+        heap_system,
+        windows_slot,
+        windows_held,
+        windows_touched,
+        async_landed,
+        inplace_late_refused,
     );
     let _ = state.writer.flush();
 }
@@ -468,5 +513,10 @@ mod tests {
         assert_eq!(names[117], "b_windows_grown");
         assert_eq!(names[118], "b_room_line_mb");
         assert_eq!(names[129], "b_grow_table_remade");
+        assert_eq!(names[130], "b_pm_private_mb");
+        assert_eq!(names[137], "b_pm_no_address_mb");
+        assert_eq!(names[145], "b_mi_commit_mb");
+        assert_eq!(names[147], "b_heap_system");
+        assert_eq!(names[152], "b_inplace_late_refused_mb");
     }
 }

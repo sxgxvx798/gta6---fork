@@ -251,9 +251,40 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     place_private(start, len, window)
 }
 
+/// B.12 (RTX 5060 low-memory fork): `VICTORY_INPLACE_SYNC_ONLY=1` (unset: as before) turns
+/// down private title memory in place ([`place_private`], `VICTORY_INPLACE` 1-2 and the
+/// fallback of 3 and more) while submissions go to the card without a wait for each
+/// ([`crate::host::late`]: the relay, on by default). The view stage
+/// (`VICTORY_INPLACE_VIEW`) is not touched: it declares its shader writes.
+///
+/// After trustno1-coder/VIctory-NVIDIA PR #4646 by faycalbaklouti (2026-12-01, GPL-3.0,
+/// open): "Legacy private windows and buffers do not declare their writes to the flight
+/// tracker. With asynchronous submissions they must use ordinary copies." This base's own
+/// note on [`level`] says the same ("Do not combine 2 with late submissions ... nothing
+/// gates it"). #4646 gates the first stage only; the V5B launchers use the fallback
+/// (`VICTORY_INPLACE=3`) beside the relay, so here both callers are gated.
+fn sync_only() -> bool {
+    crate::asked_for!("VICTORY_INPLACE_SYNC_ONLY")
+}
+
+/// Whether private memory may be placed now: always, unless the switch asks for
+/// synchronous submissions only and they are not.
+fn private_allowed(sync_only: bool, late: bool) -> bool {
+    !(sync_only && late)
+}
+
+/// B.12: private placements turned down by [`sync_only`], and their bytes, since the start.
+pub(crate) static LATE_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Private title memory in place, if it can be opened; `None` leaves the caller to make a copy.
 /// No switch here: the callers that ask it have done that ([`place_for`], [`place_fallback`]).
 fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
+    // B.12: with submissions in the air, a copy instead (`VICTORY_INPLACE_SYNC_ONLY=1`).
+    if sync_only() && !private_allowed(true, crate::host::late()) {
+        LATE_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        LATE_REFUSED[1].fetch_add(len, Ordering::Relaxed);
+        return None;
+    }
     // What the backing is, without opening anything. Only private memory is opened by this
     // stage; view memory is turned down here (a later stage opens a view of a section run) and
     // costs nothing to classify: the view registry already knows.
@@ -1875,6 +1906,17 @@ pub(crate) fn tick() {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod sync_only_tests {
+    #[test]
+    fn private_memory_is_turned_down_only_when_asked_and_submissions_are_late() {
+        assert!(super::private_allowed(false, false));
+        assert!(super::private_allowed(false, true), "unset: as before, whatever the relay");
+        assert!(super::private_allowed(true, false), "asked, but every submission is waited for");
+        assert!(!super::private_allowed(true, true));
     }
 }
 

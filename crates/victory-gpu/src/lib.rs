@@ -40,9 +40,28 @@ mod copystat;
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
 /// every block over it (`copystat`'s `Counting`). After HotScarlett (GPL-3.0),
 /// which measured it with fat LTO; mimalloc is MIT.
+/// (B.12: `VICTORY_ALLOCATOR=system` in the environment before the start: the
+/// Windows heap, [`heap`]; unset, mimalloc as before.)
 #[cfg(not(all(windows, feature = "diagnostics")))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: heap::Heap = heap::Heap;
+#[cfg(not(all(windows, feature = "diagnostics")))]
+mod heap;
+
+/// B.12: whether the layer's Rust code allocates from the Windows heap
+/// (`VICTORY_ALLOCATOR=system`; diagnostics builds count blocks through
+/// mimalloc and never do).
+#[cfg(windows)]
+pub(crate) fn heap_is_system() -> bool {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        heap::is_system()
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        false
+    }
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]

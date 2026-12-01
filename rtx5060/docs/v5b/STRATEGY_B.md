@@ -110,6 +110,8 @@ cargo build --release --bin victory
 Разбор прогона B.9 (окна памяти игры в BAR и в RAM, вытеснения правила карты, POOL_SMALL), профиль `PLAY_B_EXPERIMENTAL_B10.cmd` и колонки B.10: [B10_WINDOWS_SWEEP_SYSMEM.md](B10_WINDOWS_SWEEP_SYSMEM.md).
 Разбор прогона B.10 (белый Джейсон: отпускание текстур между перезаписью слотов; неправильные цвета; RAM), аудит 40 форков, профиль `PLAY_B_EXPERIMENTAL_B11.cmd`: [B11_CROSS_FORK_AUDIT_AND_TEXTURE_FIX.md](B11_CROSS_FORK_AUDIT_AND_TEXTURE_FIX.md).
 
+B.12: открытые PR апстрима (#4200-#4724) и диффы форков; рентген «невидимых» ~12 GB private (commit без страниц, 23 новые колонки CSV); `ALLOCATOR=system` (#4531), `ASYNC_LAND` (#4396), `INPLACE_SYNC_ONLY` (по #4646), `SUBMIT_SPLIT`/`OFF_LINE`, `WAIT_RESIDENT=textures`; профиль `PLAY_B_EXPERIMENTAL_B12.cmd`: [B12_OPEN_PRS_CPU_AND_RAM_DEEP_DIVE.md](B12_OPEN_PRS_CPU_AND_RAM_DEEP_DIVE.md).
+
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
   `x86_64-pc-windows-msvc`. Предупреждения clippy есть только в строках базы, не в наших.

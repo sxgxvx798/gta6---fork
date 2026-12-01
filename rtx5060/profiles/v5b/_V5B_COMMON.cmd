@@ -246,6 +246,48 @@ if "%V5B_B11%"=="1" set "V5B_B11_SET=--set VICTORY_SWEEP_HELD_GRACE_S=10 --set V
 if "%V5B_B11%"=="2" set "V5B_B11_SET=--set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_SWEEP_CAPPED=1 --set VICTORY_KEEP_SIZED=0"
 if "%V5B_B11%"=="3" set "V5B_B11_SET=--set VICTORY_SWEEP_HELD_GRACE_S=10 --set VICTORY_KEEP_SIZED=0"
 
+rem B.12 (EXPERIMENTAL, empty unless V5B_B12 is set before a launcher: STABLE,
+rem B.11 and DIAGNOSTIC's default mode do not change; none of these is in the
+rem shader cache key). Taken from open upstream pull requests after their
+rem diffs were read. See docs/v5b/B12_OPEN_PRS_CPU_AND_RAM_DEEP_DIVE.md.
+rem   V5B_B12=1  all of B.12:
+rem              ALLOCATOR=system  the layer's Rust code on the Windows heap,
+rem                    not mimalloc (upstream PR #4531, measured on this base
+rem                    e1251c3 on an RTX 5060 Ti: 1.2-1.5 GB less peak private
+rem                    memory). Chosen at the first allocation: set in the
+rem                    environment here AND passed with --set, so a restart
+rem                    from the F1 menu keeps it.
+rem              INPLACE_SYNC_ONLY=1  no private title memory in place while
+rem                    the relay sends ahead (upstream PR #4646: such buffers
+rem                    do not declare their writes to the flights); the view
+rem                    stage (INPLACE_VIEW=2) stays.
+rem              ASYNC_LAND=1  landed lists reset and buried by the helper
+rem                    thread, not the submitting one (upstream PR #4396:
+rem                    2.3-3.8 ms a frame there).
+rem              SUBMIT_SPLIT=1 + OFF_LINE=1  the next submission prepared
+rem                    while one is sent (base switches, off; upstream PR
+rem                    #4654 turns them on: "the card stands 25-45 ms a frame
+rem                    waiting on the submitting thread").
+rem              WAIT_RESIDENT=textures  new plain buffers are not waited for
+rem                    to become resident; texture blocks still are (base
+rem                    switch; upstream PR #4644: stall seconds 36 -> 17 %%).
+rem              PROCESS_HEAPS=1  the process heaps' committed and kept-free
+rem                    bytes in the CSV (b_heaps_*; walks them every 5 s).
+rem   V5B_B12=2  RAM only: ALLOCATOR=system + INPLACE_SYNC_ONLY + PROCESS_HEAPS.
+rem   V5B_B12=3  CPU only: ASYNC_LAND + SUBMIT_SPLIT + OFF_LINE +
+rem              WAIT_RESIDENT=textures + PROCESS_HEAPS.
+rem   V5B_B12=4  X-ray only: PROCESS_HEAPS (B.11 as it is, the new columns).
+rem   V5B_MI_PURGE=1  mimalloc gives freed memory back at once
+rem              (MIMALLOC_PURGE_DELAY=0; its default here is 1000 ms). Only
+rem              with mimalloc, i.e. V5B_B12=3 or 4.
+set "V5B_B12_SET="
+if "%V5B_B12%"=="1" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
+if "%V5B_B12%"=="2" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_PROCESS_HEAPS=1"
+if "%V5B_B12%"=="3" set "V5B_B12_SET=--set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
+if "%V5B_B12%"=="4" set "V5B_B12_SET=--set VICTORY_PROCESS_HEAPS=1"
+rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
+rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
+
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%I"

@@ -6735,6 +6735,35 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
 }
 
+/// True once `victory-late-wait` ([`late_helper`]) has entered its wait loop
+/// and will drain `line.landed` and call [`bury`] on every landing poke.
+static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// B.12: submissions whose landed lists [`Host::send_late`] left to
+/// [`late_helper`] (`VICTORY_ASYNC_LAND=1`), since the start (telemetry CSV).
+pub(crate) static ASYNC_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether [`Host::send_late`] leaves resetting landed command lists and
+/// burying retired GPU objects to [`late_helper`] when [`relay`] is active
+/// (`VICTORY_ASYNC_LAND=1`; unset or anything else: done inline on the
+/// submitting thread, exactly as before).
+///
+/// B.12 (RTX 5060 low-memory fork): ported from trustno1-coder/VIctory-NVIDIA
+/// PR #4396 by Andreww2009 (2026-11-30, GPL-3.0, open), where it is on by
+/// default. Measured there on an RTX 5080 Laptop / Core Ultra 9 275HX
+/// (`v2026.11.30.02`): with `VICTORY_SUBMIT_SPLIT=0`, `send_late` spent
+/// 2.3-3.8 ms per frame in `AFTER_SEND` synchronously calling `land()` +
+/// `bury()` for ~200 host command lists even though `relay_worker` already
+/// pokes `late_helper` on every landing. Off here unless asked.
+fn async_land() -> bool {
+    crate::asked_for!("VICTORY_ASYNC_LAND")
+}
+
+/// Pure decision helper for whether `send_late` can skip inline `land()`/`bury()`.
+fn helper_handles_landing(apart: bool, relay_on: bool, helper_up: bool, async_on: bool) -> bool {
+    apart || (relay_on && helper_up && async_on)
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -6750,6 +6779,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LATE_HELPER_UP.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -7535,7 +7565,16 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{continues, helper_handles_landing, join_ranges, touches};
+
+    #[test]
+    fn helper_handles_landing_requires_relay_and_live_helper_unless_split() {
+        assert!(helper_handles_landing(true, false, false, false));
+        assert!(helper_handles_landing(false, true, true, true));
+        assert!(!helper_handles_landing(false, true, true, false));
+        assert!(!helper_handles_landing(false, true, false, true));
+        assert!(!helper_handles_landing(false, false, true, true));
+    }
 
     #[test]
     fn joining_flight_ranges_reuses_storage_and_keeps_covering_later_ranges() {
@@ -9833,7 +9872,13 @@ impl Host {
         drop(submitted);
         // Published: the helper thread does it, poked by every landing
         // ([`late_helper`]), and this one goes on to the next submission.
-        if !apart {
+        // B.12, `VICTORY_ASYNC_LAND=1` with the relay: the same once the
+        // helper runs (it resets landed lists and buries retired objects on
+        // every landing poke).
+        let async_on = !apart && async_land();
+        if async_on && helper_handles_landing(apart, relay(), LATE_HELPER_UP.load(Ordering::Acquire), true) {
+            ASYNC_LANDED.fetch_add(1, Ordering::Relaxed);
+        } else if !apart {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
             bury(FINISHED.load(Ordering::Acquire));
