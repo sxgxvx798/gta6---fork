@@ -72,11 +72,11 @@ pool_drain_chosen,pool_drain_emptied,pool_drain_given_up,pool_moved,pool_moved_m
 b_gone_neutral,b_low_ram_mode,b_xmem_title,\
 b_card_copies_mb,b_windows_card_mb,b_arena_card_mb,b_windows_mapped_mb,b_mirror_private_mb,b_mirror_file_mb,\
 b_sysmem_copies_mb,b_upload_chunks_mb,b_upload_other_mb,b_title_pages_mb,b_title_committed_mb,\
-b_pipelines_made,b_pipelines_loaded,b_returned_kept\n";
+b_pipelines_made,b_pipelines_loaded,b_returned_kept,b_direct_mb\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 81;
+const COLUMNS: usize = 82;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -190,6 +190,8 @@ pub(crate) fn record(w: FrameWindow) {
     let pipelines_made = crate::pipeline::library::MADE.load(Ordering::Relaxed);
     let pipelines_loaded = crate::pipeline::library::LOADED.load(Ordering::Relaxed);
     let returned_kept = crate::resource::RETURNED_KEPT.load(Ordering::Relaxed);
+    // B.7: title memory the GPU reads in place (`VICTORY_INPLACE_VIEW`, `VICTORY_INPLACE=3`).
+    let direct = crate::residency::direct_live_bytes() / MIB;
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -241,7 +243,7 @@ pub(crate) fn record(w: FrameWindow) {
          {},,,,{},{},{},{},{},{},,,{},,\
          ,,,,,,,,\
          {},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -308,6 +310,7 @@ pub(crate) fn record(w: FrameWindow) {
         pipelines_made,
         pipelines_loaded,
         returned_kept,
+        direct,
     );
     let _ = state.writer.flush();
 }
@@ -328,5 +331,6 @@ mod tests {
         assert_eq!(names[64..67], ["b_gone_neutral", "b_low_ram_mode", "b_xmem_title"]);
         assert_eq!(names[67], "b_card_copies_mb");
         assert_eq!(names[80], "b_returned_kept");
+        assert_eq!(names[81], "b_direct_mb");
     }
 }

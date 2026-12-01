@@ -124,13 +124,30 @@ rem STAGING_NO_ZERO, QUEUE_FRESH_FIRST, POOL_COMPACT. CARD_AWAKE is off by
 rem default here. --res: Series S always outputs 1920x1080 (scene 960x540 with
 rem DLSS Performance); "--res 1440" in the log is the option's default and is
 rem used only by the Series X profile. "--res 1080" does not exist.
-rem B.6: RETURNED_IDLE_MS=20000  a texture the idle sweep let go once and that
-rem                       came back is let go again only after 20 s idle, not
-rem                       after 1.5 s (B.5 run 022258: 89,702 let go, 24,078
-rem                       back in 10 min; the player's textures went white
-rem                       while uploading again). A flush still takes them.
+rem B.6/B.7: RETURNED_IDLE_MS=60000  a texture let go once (by the idle sweep
+rem                       or by slot eviction) that came back is not let go
+rem                       again for 60 s. B.6 had it in the idle sweep only;
+rem                       slot eviction, which lets most go, never asked it
+rem                       (run 030025: b_returned_kept=0, 83,309 let go).
+rem B.7: SLOT_EVICT_IDLE_MS=8000  slot eviction lets a texture go only after
+rem                       its slots went unseen 8 s (base: 3 s over the card's
+rem                       budget, where this card sits the whole run).
+rem B.7: INPLACE_VIEW=2 + INPLACE=3  the copies the base refuses a card side
+rem                       (b_sysmem_copies_mb 3.3-3.8 GB in run 030025: full
+rem                       copies of title memory in PC memory) are made as
+rem                       buffers over the title's own memory instead: no
+rem                       copy, no refresh, no copy-back. The base's own path
+rem                       (53094eba, off by default, not measured upstream).
+rem                       Where the memory cannot be opened the copy is made
+rem                       as before. b_direct_mb shows what is in place.
+rem                       set V5B_INPLACE=0 before a launcher turns it off.
+if not defined V5B_INPLACE set "V5B_INPLACE=1"
+set "V5B_INPLACE_SET="
+if not "%V5B_INPLACE%"=="0" set "V5B_INPLACE_SET=--set VICTORY_INPLACE_VIEW=2 --set VICTORY_INPLACE=3 --set VICTORY_MEMORY_REPORT=1"
 set V5B_LIMITS=--set VICTORY_CARD_ALL=0 ^
- --set VICTORY_RETURNED_IDLE_MS=20000 ^
+ %V5B_INPLACE_SET% ^
+ --set VICTORY_RETURNED_IDLE_MS=60000 ^
+ --set VICTORY_SLOT_EVICT_IDLE_MS=8000 ^
  --set VICTORY_TEXTURE_CATCHUP=0 ^
  --set VICTORY_TEXTURE_STAGE_MB=96 ^
  --set VICTORY_SPARE_BLOCKS=4 ^

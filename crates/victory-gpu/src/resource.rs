@@ -2384,6 +2384,12 @@ fn hosted_with(
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            // B.7: back after any let-go (the sweep's too, not only slot
+            // eviction's): slot eviction's protection starts now
+            // (`VICTORY_RETURNED_IDLE_MS`).
+            if returned_idle_ms() > 0 {
+                r.host.slot_returned.store(crate::host::moment().max(1), Relaxed);
+            }
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
@@ -3793,6 +3799,35 @@ fn sweep_idle_ms(idle_ms: u64, came_back: bool, returned_ms: u64, flush: bool) -
     if came_back && !flush { idle_ms.max(returned_ms) } else { idle_ms }
 }
 
+/// `VICTORY_SLOT_EVICT_IDLE_MS` (RTX 5060 low-memory fork, B.7; unset or 0:
+/// as before): the least time no draw's table may have shown a texture's
+/// slots before slot eviction lets it go with them. Over the card's budget
+/// the base takes 3 s, and an 8 GB card with frame generation is over it for
+/// the whole run (windows in mapped card memory, targets and Streamline are
+/// not textures): in V5B run 20261201-030025 83,309 copies went and 18,700
+/// came back in 12 minutes, most by this path, and the slots showed the
+/// neutral stand-in until the texture was uploaded again (the player white
+/// in parts, grass white or black). A flush is not held to it.
+#[cfg(windows)]
+fn slot_evict_idle_floor_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_SLOT_EVICT_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if ms > 0 {
+            tracing::info!(ms, "slot eviction lets a texture go only after its slots went unseen this long (VICTORY_SLOT_EVICT_IDLE_MS)");
+        }
+        ms
+    })
+}
+
+/// The idle time of slot eviction: 3 s over the card's budget, else the
+/// sweep's time held to 4-15 s; never under `floor` (0: none).
+#[cfg(any(windows, test))]
+fn slot_evict_idle_ms(over_budget: bool, idle_ms: u64, floor: u64) -> u64 {
+    let base = if over_budget { 3_000 } else { idle_ms.clamp(4_000, 15_000) };
+    base.max(floor)
+}
+
 // Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patches 06 and 07 and the slot eviction of their base.
 
@@ -4241,11 +4276,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
-    let evict_idle_ms = if over_budget {
-        3_000
-    } else {
-        idle_ms.clamp(4_000, 15_000)
-    };
+    let evict_idle_ms = slot_evict_idle_ms(over_budget, idle_ms, slot_evict_idle_floor_ms());
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
@@ -4294,8 +4325,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
         return (0, 0);
     }
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
-    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush };
+    let base_protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
+    // B.6/B.7: copies that came back are kept at least `VICTORY_RETURNED_IDLE_MS`.
+    let protect_ms = base_protect_ms.max(returned_idle_ms());
+    let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, base_protect_ms, flush };
     // A flush (F7, F8) says at once what it let go, so it looks here.
     if !forced && slot_evict_aside() {
         slot_look_aside(job);
@@ -4329,6 +4362,9 @@ struct SlotJob {
     frame: u64,
     cutoff: u64,
     protect_ms: u64,
+    /// The base's own protection (10 s over budget, else [`PROTECT_MS`]):
+    /// what [`returned_idle_ms`] adds is counted in [`RETURNED_KEPT`].
+    base_protect_ms: u64,
     flush: u8,
 }
 
@@ -4361,6 +4397,9 @@ fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
     }
     let back = r.host.slot_returned.load(Relaxed);
     if job.flush != FLUSH_HARD && back != 0 && !crate::host::long_ago(back, job.protect_ms, 0) {
+        if crate::host::long_ago(back, job.base_protect_ms, 0) {
+            RETURNED_KEPT.fetch_add(1, Relaxed);
+        }
         return;
     }
     let stamp = r.host.used.load(Relaxed);
@@ -6447,6 +6486,7 @@ mod tests {
             frame: 100,
             cutoff: 50,
             protect_ms: super::PROTECT_MS,
+            base_protect_ms: super::PROTECT_MS,
             flush: 0,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
@@ -6484,6 +6524,7 @@ mod tests {
             frame: 0,
             cutoff: 0,
             protect_ms: 0,
+            base_protect_ms: 0,
             flush: 0,
         };
         let result = crate::descriptor::with_texture_eviction_heap(|heap, host| {
@@ -6540,7 +6581,7 @@ mod tests {
                 assert!(host.mirror(0, handle, true).is_some());
                 assert_ne!(crate::descriptor::record_at(handle).unwrap(), before);
                 super::resource(original).host.used.store(crate::host::moment().max(1), Relaxed);
-                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, flush: 0 };
+                let job = super::SlotJob { need: 1, evict_idle_ms: 0, frames: 0, frame: 0, cutoff: 0, protect_ms: 0, base_protect_ms: 0, flush: 0 };
                 let result = super::slot_apply(vec![victim], &job, false);
                 let (texture, _) = super::hosted(replacement, false).expect("replacement host texture");
                 let preserved = host.texture_slot_made_from(0, handle)
@@ -8939,6 +8980,16 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(texture_bytes(buf), None, "buffers must not report a texture footprint");
         resource_release(buf);
+    }
+
+    #[test]
+    fn slot_eviction_idle_time_has_a_floor_only_when_asked() {
+        use super::slot_evict_idle_ms;
+        assert_eq!(slot_evict_idle_ms(true, 1_500, 0), 3_000, "over budget: the base's 3 s");
+        assert_eq!(slot_evict_idle_ms(false, 1_500, 0), 4_000);
+        assert_eq!(slot_evict_idle_ms(false, 600_000, 0), 15_000);
+        assert_eq!(slot_evict_idle_ms(true, 1_500, 8_000), 8_000);
+        assert_eq!(slot_evict_idle_ms(false, 600_000, 8_000), 15_000, "a floor never shortens it");
     }
 
     #[test]
