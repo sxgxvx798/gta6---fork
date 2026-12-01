@@ -551,6 +551,22 @@ pub(crate) fn span_parts() -> [u64; 4] {
     ]
 }
 
+/// For the telemetry CSV (B.10), of the windows of title memory outside
+/// buffers alive ([`LOOSE`]): how many, their bytes, the bytes between the
+/// lowest and the highest address asked for in each (a window is its whole
+/// 4 MiB cell and [`reach`] whatever was asked, unless [`grow`]), and the
+/// windows a longer one took the place of since the start ([`GROWN`]).
+pub(crate) fn window_parts() -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        out[0] += 1;
+        out[1] += s.len;
+        out[2] += s.asked[1].load(Ordering::Relaxed).saturating_sub(s.asked[0].load(Ordering::Relaxed));
+    }
+    out[3] = GROWN[0].load(Ordering::Relaxed);
+    out
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)

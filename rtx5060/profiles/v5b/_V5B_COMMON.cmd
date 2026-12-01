@@ -200,6 +200,24 @@ if "%V5B_B9%"=="1" set "V5B_B9_SET=--set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1"
 if "%V5B_B9%"=="2" set "V5B_B9_SET=--set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_POOL_SMALL=1"
 if "%V5B_B9%"=="3" set "V5B_B9_SET=--set VICTORY_POOL_SMALL=1"
 
+rem B.10 (EXPERIMENTAL, empty unless V5B_B10 is set before a launcher: STABLE
+rem and DIAGNOSTIC's default mode do not change; none of these is in the
+rem shader cache key). Run 20261201-051655 (B.9, V5B_B9=2): windows of title
+rem memory in CPU-mapped VRAM up to 2108 MB, the same kind of windows in
+rem system memory 2840-3432 MB (b_sys_other_mb), about 113,000 textures let
+rem go by the idle sweep's card rule at 1.5 s idle.
+rem   V5B_B10=1  WINDOW_GROW=1 + SWEEP_IDLE_FLOOR_MS=8000 (both below).
+rem   V5B_B10=2  WINDOW_GROW=1 alone: a 4 MiB cell's window covers only the
+rem              256 KiB steps asked for and grows when more is (the base's
+rem              switch, off by default; upstream RTX 5080: 3,100 MB of
+rem              windows over 1,700 MB asked). Fewer bytes in VRAM and RAM.
+rem   V5B_B10=3  SWEEP_IDLE_FLOOR_MS=8000 alone: the card rule lets a texture
+rem              copy no slot holds go after 8 s idle, not 1.5 s (B.10).
+set "V5B_B10_SET="
+if "%V5B_B10%"=="1" set "V5B_B10_SET=--set VICTORY_WINDOW_GROW=1 --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
+if "%V5B_B10%"=="2" set "V5B_B10_SET=--set VICTORY_WINDOW_GROW=1"
+if "%V5B_B10%"=="3" set "V5B_B10_SET=--set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
+
 rem Timestamp and log folder for the CSVs.
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%I"

@@ -22,7 +22,11 @@
 //! (`b_evict_*`, `b_slot_sampled_kept`), the widest free range of the
 //! texture blocks, the system-memory copies by why they have no card side
 //! (`b_sys_*`), and why title memory was not put in place (`b_direct_*`,
-//! `b_noopen_*`, MB since the start).
+//! `b_noopen_*`, MB since the start). B.10 adds what the idle sweep's card
+//! rule let go (`b_evict_sweep`, `b_evict_sweep_mb`, since the start) and the
+//! windows of title memory outside buffers alive (`b_windows_n`,
+//! `b_windows_mb`, `b_windows_asked_mb`) with those a longer one took the
+//! place of (`b_windows_grown`, `VICTORY_WINDOW_GROW=1`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -89,11 +93,12 @@ b_wait_most_ms,b_relay_fetch_ms,b_relay_idle_ms,b_fill_title_asked,b_fill_title_
 b_evict_slot,b_evict_streamed,b_evict_slot_back,b_evict_slot_back_fast,b_slot_sampled_kept,b_pool_widest_free_mb,\
 b_sys_budget_mb,b_sys_cap_mb,b_sys_not_eligible_mb,b_sys_view_copy_mb,b_sys_other_mb,\
 b_direct_not_open_mb,b_direct_cap_mb,b_direct_host_mb,\
-b_noopen_view_run_mb,b_noopen_unmapped_mb,b_noopen_scattered_mb,b_noopen_holes_mb\n";
+b_noopen_view_run_mb,b_noopen_unmapped_mb,b_noopen_scattered_mb,b_noopen_holes_mb,\
+b_evict_sweep,b_evict_sweep_mb,b_windows_n,b_windows_mb,b_windows_asked_mb,b_windows_grown\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 112;
+const COLUMNS: usize = 118;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -233,6 +238,10 @@ pub(crate) fn record(w: FrameWindow) {
     let [direct_not_open, direct_cap, direct_refused, direct_unavailable] =
         crate::residency::direct_refused_bytes().map(|b| b / MIB);
     let noopen = crate::inplace::NOT_OPENABLE_BYTES.each_ref().map(|b| b.load(Ordering::Relaxed) / MIB);
+    // B.10: what the idle sweep's card rule let go since the start, and the windows of title
+    // memory outside buffers alive (BAR or system memory alike).
+    let [evict_sweep, evict_sweep_bytes] = crate::resource::SWEEP_GONE.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let [windows_n, windows_bytes, windows_asked, windows_grown] = crate::shadow::window_parts();
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -286,7 +295,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -384,6 +394,12 @@ pub(crate) fn record(w: FrameWindow) {
         noopen[1],
         noopen[2],
         noopen[3],
+        evict_sweep,
+        evict_sweep_bytes / MIB,
+        windows_n,
+        windows_bytes / MIB,
+        windows_asked / MIB,
+        windows_grown,
     );
     let _ = state.writer.flush();
 }
@@ -411,5 +427,7 @@ mod tests {
         assert_eq!(names[94], "b_evict_slot");
         assert_eq!(names[100], "b_sys_budget_mb");
         assert_eq!(names[111], "b_noopen_holes_mb");
+        assert_eq!(names[112], "b_evict_sweep");
+        assert_eq!(names[117], "b_windows_grown");
     }
 }

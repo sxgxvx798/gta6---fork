@@ -19,6 +19,10 @@ rem   set V5B_DIAG=b8fill    b8 + FILL_TITLE=1 + FILL_TITLE_FAST=1 (V5B_B8=2).
 rem   set V5B_DIAG=b9keep    STABLE + SLOT_EVICT_SAMPLED_KEEP=1 (V5B_B9=1).
 rem   set V5B_DIAG=b9small   STABLE + POOL_SMALL=1 (V5B_B9=3).
 rem   set V5B_DIAG=b9        STABLE + both (V5B_B9=2).
+rem   set V5B_DIAG=b10floor  STABLE + SWEEP_IDLE_FLOOR_MS=8000 (V5B_B10=3).
+rem   set V5B_DIAG=b10grow   STABLE + WINDOW_GROW=1 (V5B_B10=2).
+rem   set V5B_DIAG=b10       STABLE + both + SLOT_EVICT_SAMPLED_KEEP=1, no
+rem                          POOL_SMALL (PLAY_B_EXPERIMENTAL_B10's default).
 rem   set V5B_DIAG=vanilla   the base without the fork's fixes.
 rem   set V5B_DIAG_FG=3      before running: FG 3X instead of 2X.
 rem ============================================================================
@@ -34,6 +38,9 @@ if /i "%V5B_DIAG%"=="b8fill" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICT
 if /i "%V5B_DIAG%"=="b9keep" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1"
 if /i "%V5B_DIAG%"=="b9small" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_POOL_SMALL=1"
 if /i "%V5B_DIAG%"=="b9" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_POOL_SMALL=1"
+if /i "%V5B_DIAG%"=="b10floor" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
+if /i "%V5B_DIAG%"=="b10grow" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_WINDOW_GROW=1"
+if /i "%V5B_DIAG%"=="b10" set "DIAG_EXTRA=%V5B_FIXES% %V5B_LIMITS% --set VICTORY_SLOT_EVICT_SAMPLED_KEEP=1 --set VICTORY_WINDOW_GROW=1 --set VICTORY_SWEEP_IDLE_FLOOR_MS=8000"
 if /i "%V5B_DIAG%"=="vanilla" set "DIAG_EXTRA="
 set "INT_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_internal.csv"
 set "MON_CSV=%~dp0logs\diag_v5b_%V5B_DIAG%_%TS%_monitor.csv"

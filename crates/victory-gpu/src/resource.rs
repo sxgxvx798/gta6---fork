@@ -3470,6 +3470,10 @@ pub(crate) fn let_go_idle() {
         }
         None => (idle_ms, most),
     };
+    // B.10: the card rule's short idle times have a floor (`VICTORY_SWEEP_IDLE_FLOOR_MS`); a
+    // flush is not held to it, nor the PC's rule (title memory no longer mapped: nothing
+    // draws it again).
+    let idle_ms = sweep_idle_floor(idle_ms, sweep_idle_floor_ms(), flush != 0 || unmapped_only);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3677,6 +3681,8 @@ pub(crate) fn let_go_idle() {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
+            SWEEP_GONE[0].fetch_add(1, Relaxed);
+            SWEEP_GONE[1].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
             if first.is_none() {
@@ -3791,6 +3797,40 @@ pub(crate) fn returned_idle_ms() -> u64 {
 #[cfg(windows)]
 pub(crate) static RETURNED_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `VICTORY_SWEEP_IDLE_FLOOR_MS` (RTX 5060 low-memory fork, B.10; unset or 0: off, as before):
+/// the least idle time after which the idle sweep ([`let_go_idle`], the card rule) lets a texture's
+/// host copy go. The card rule takes copies idle 1.5 s while the card's use is 5 % over the
+/// texture queue's line, and an 8 GB card with frame generation is there the whole run: in V5B
+/// run 20261201-051655 (B.9) 126,196 copies went in 12.6 minutes, 13,213 of them streamed out
+/// and none by slot eviction, so about 113,000 by this rule, and 31,192 came back (white or
+/// gray while their upload ran). 1.5 s is 10-15 frames at 6-10 fps. The rule only takes copies no
+/// descriptor slot holds (`references == 1`): a texture a slot shows stays whatever its idle
+/// time. A flush is not held to the floor, nor the PC's rule (title memory unmapped).
+#[cfg(windows)]
+fn sweep_idle_floor_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_SWEEP_IDLE_FLOOR_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if ms > 0 {
+            tracing::info!(ms, "the idle sweep lets a texture copy go only after this long idle (VICTORY_SWEEP_IDLE_FLOOR_MS)");
+        }
+        ms
+    })
+}
+
+/// [`sweep_idle_floor_ms`] applied: `idle_ms` raised to `floor`, except at a flush.
+#[cfg(any(windows, test))]
+fn sweep_idle_floor(idle_ms: u64, floor: u64, flush: bool) -> u64 {
+    if flush { idle_ms } else { idle_ms.max(floor) }
+}
+
+/// Since the start: host copies of textures the idle sweep's main pass ([`let_go_idle`]: the
+/// card rule, the soft budget or the PC's rule; not the streamed-out ones before it) let go, and
+/// their bytes.
+/// For the telemetry CSV (B.10).
+#[cfg(windows)]
+pub(crate) static SWEEP_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The idle time a copy needs to go at a sweep: `idle_ms`, or for a copy
 /// that came back after being let go ([`returned_idle_ms`]) the longer of the
 /// two, except at a flush.
@@ -3805,7 +3845,8 @@ fn sweep_idle_ms(idle_ms: u64, came_back: bool, returned_ms: u64, flush: bool) -
 /// the base takes 3 s, and an 8 GB card with frame generation is over it for
 /// the whole run (windows in mapped card memory, targets and Streamline are
 /// not textures): in V5B run 20261201-030025 83,309 copies went and 18,700
-/// came back in 12 minutes, most by this path, and the slots showed the
+/// came back in 12 minutes (by which path that run did not say; in run
+/// 20261201-051655 none went by this one), and the slots showed the
 /// neutral stand-in until the texture was uploaded again (the player white
 /// in parts, grass white or black). A flush is not held to it.
 #[cfg(windows)]
@@ -8990,6 +9031,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot_evict_idle_ms(false, 600_000, 0), 15_000);
         assert_eq!(slot_evict_idle_ms(true, 1_500, 8_000), 8_000);
         assert_eq!(slot_evict_idle_ms(false, 600_000, 8_000), 15_000, "a floor never shortens it");
+    }
+
+    #[test]
+    fn the_sweep_idle_floor_raises_short_times_except_at_a_flush() {
+        use super::sweep_idle_floor;
+        assert_eq!(sweep_idle_floor(1_500, 0, false), 1_500, "off: as before");
+        assert_eq!(sweep_idle_floor(1_500, 8_000, false), 8_000);
+        assert_eq!(sweep_idle_floor(600_000, 8_000, false), 600_000, "a longer time stays");
+        assert_eq!(sweep_idle_floor(1_000, 8_000, true), 1_000, "a flush is not held to it");
     }
 
     #[test]
