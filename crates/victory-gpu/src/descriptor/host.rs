@@ -598,6 +598,22 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     let dimension = match view {
         View::Shader(_, Some(desc)) => desc[1],
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        // B.15: a view the title made without a description (the texture whole) has the
+        // texture's own dimension; before, it got a null 2D view: black while its texture is
+        // let go or uploaded (`b_sw_null_default` counts them either way).
+        View::Shader(r, None) => {
+            let own = crate::resource::default_srv_dimension(*r as crate::object::This);
+            if own.is_some() {
+                NEUTRAL_DEFAULT[0].fetch_add(1, Ordering::Relaxed);
+            }
+            match own {
+                Some(own) if neutral_default_view() => {
+                    NEUTRAL_DEFAULT[1].fetch_add(1, Ordering::Relaxed);
+                    own
+                }
+                _ => 0,
+            }
+        }
         _ => 0,
     };
     let all = neutral_all_kinds();
@@ -721,6 +737,18 @@ pub(crate) mod why {
 /// place that got a null view instead (`why::NULL + place`). Their sum's first half is
 /// `neutral_standins` (with [`NEUTRAL_KINDS`]).
 pub(crate) static NEUTRAL_WHY: [AtomicU64; 2 * why::N] = [const { AtomicU64::new(0) }; 2 * why::N];
+
+/// B.15: slots of textures viewed without a description that [`neutral_for`] met, since the
+/// start (before B.15 all of them got a null view: black); and those given the stand-in of their
+/// texture's dimension instead (`VICTORY_NEUTRAL_DEFAULT_VIEW=1`).
+pub(crate) static NEUTRAL_DEFAULT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `VICTORY_NEUTRAL_DEFAULT_VIEW=1` (RTX 5060 low-memory fork, B.15; off: a null view, as
+/// before): a slot whose title view has no description gets the gray stand-in of its texture's
+/// dimension while its texture is not there, as one with a description does, not black.
+fn neutral_default_view() -> bool {
+    crate::asked_for!("VICTORY_NEUTRAL_DEFAULT_VIEW")
+}
 
 /// B.14: stand-ins given with alpha 0 ([`neutral_clear`]), since the start.
 pub(crate) static NEUTRAL_CLEARED: AtomicU64 = AtomicU64::new(0);
@@ -7635,8 +7663,52 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, levels: u32)
             let t = unsafe { &mut desc.Anonymous.Texture2DArray };
             shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
         }
-        _ => {}
+        // B.15: other dimensions of a copy begun at a later level. Before, their levels were
+        // not shifted: a cube's view asked for the console's level count of a host texture
+        // with `base` fewer (past its end), and its first level for a level `base` smaller.
+        other => {
+            FROM_BASE_OTHER.fetch_add(1, Ordering::Relaxed);
+            if !from_base_all() {
+                return;
+            }
+            // SAFETY: the member its dimension says, each.
+            unsafe {
+                match other {
+                    D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                        let t = &mut desc.Anonymous.TextureCube;
+                        shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+                    }
+                    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                        let t = &mut desc.Anonymous.TextureCubeArray;
+                        shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+                    }
+                    D3D12_SRV_DIMENSION_TEXTURE3D => {
+                        let t = &mut desc.Anonymous.Texture3D;
+                        shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+                    }
+                    D3D12_SRV_DIMENSION_TEXTURE1D => {
+                        let t = &mut desc.Anonymous.Texture1D;
+                        shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+                    }
+                    D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                        let t = &mut desc.Anonymous.Texture1DArray;
+                        shift(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
+}
+
+/// B.15: views of a host copy begun at a later level ([`from_base`]) of another dimension than
+/// 2D or a 2D array (cubes, 3D, 1D), since the start: before B.15 their levels were not shifted.
+pub(crate) static FROM_BASE_OTHER: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_FROM_BASE_ALL=1` (RTX 5060 low-memory fork, B.15; off: as before): [`from_base`]
+/// shifts the levels of every dimension's view, not 2D ones alone.
+fn from_base_all() -> bool {
+    crate::asked_for!("VICTORY_FROM_BASE_ALL")
 }
 
 /// Writes of a slot with another view of the placed texture it showed,

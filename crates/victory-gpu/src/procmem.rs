@@ -38,12 +38,71 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 /// and what it committed through `XMemVirtualAlloc`), see [`title_host_split`].
 const HOST: usize = 1 << 40;
 
-/// B.14: the private bytes `private` split into the title's own (`title_pages` it holds and
-/// `title_committed` through `XMemVirtualAlloc`, at most `private`) and the rest (the layer, the
-/// driver, the system's libraries), with no walk.
-pub(crate) fn title_host_split(private: u64, title_pages: u64, title_committed: u64) -> [u64; 2] {
-    let title = title_pages.saturating_add(title_committed).min(private);
+/// B.14: the private bytes `private` split into the title's own (what it committed through
+/// `XMemVirtualAlloc`, at most `private`) and the rest (the layer, the driver, the system's
+/// libraries), with no walk.
+///
+/// B.15: the title's physical pages are no longer counted in. They are views of sections
+/// (`victory-hle`'s `XMemAllocatePhysicalPages`: `CreateFileMappingW` on the page file), whose
+/// commit is the system's, not the process's private bytes: five seconds into B.13 run 074818 the
+/// process had 6,068 MB private while the pages alone were 4,679 MB and the committed 2,996 MB.
+/// B.14's split (pages + committed) gave the title 7,767 MB of 20,721 and the rest 12,954 MB; the
+/// title's private part is its 3,088 MB committed, the rest 17,633 MB.
+pub(crate) fn title_host_split(private: u64, title_committed: u64) -> [u64; 2] {
+    let title = title_committed.min(private);
     [title, private - title]
+}
+
+/// `VICTORY_HEAP_COMPACT_S=<s>` (RTX 5060 low-memory fork, B.15; unset or 0: off; 10 to 600):
+/// with the Windows heap for the layer's Rust code (`VICTORY_ALLOCATOR=system`), every so many
+/// seconds a thread of its own asks the heap to give back the free memory it keeps committed
+/// (`HeapCompact`). B.12 run 071406: 4,741 MB committed in the process heaps, 450 MB of it free.
+/// The heap is locked while it compacts (allocations of other threads wait): the time is in the
+/// CSV (`b_heap_compact_ms`), and the private bytes it gave back (`b_heap_compact_mb`).
+fn compact_every_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| compact_every_of(std::env::var("VICTORY_HEAP_COMPACT_S").ok().as_deref()))
+}
+
+/// [`compact_every_ms`] for a setting: 0 (off) unless 10 to 600 seconds.
+fn compact_every_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| (10..=600).contains(s)).map_or(0, |s| s * 1000)
+}
+
+/// Compactions run, microseconds they took, and private bytes the process had fewer after than
+/// before each (none counted when it had more), since the start ([`compact_tick`]).
+pub(crate) static COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Called with the frame-rate line's five-second part: a compaction when one is due
+/// ([`compact_every_ms`]), on a thread of its own, never two at once.
+pub(crate) fn compact_tick() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let every = compact_every_ms();
+    if every == 0 || !crate::heap_is_system() {
+        return;
+    }
+    let now = crate::host::coarse_ms();
+    if now.saturating_sub(LAST.load(Relaxed)) < every || RUNNING.swap(true, Relaxed) {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    let started = std::thread::Builder::new().name("victory-heap-compact".into()).spawn(|| {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        let before = process_memory().1;
+        let began = std::time::Instant::now();
+        // SAFETY: the process heap, which lives as long as the process; no flags.
+        unsafe { HeapCompact(GetProcessHeap(), 0) };
+        let took = began.elapsed().as_micros() as u64;
+        let after = process_memory().1;
+        COMPACTED[0].fetch_add(1, Relaxed);
+        COMPACTED[1].fetch_add(took, Relaxed);
+        COMPACTED[2].fetch_add(before.saturating_sub(after), Relaxed);
+        RUNNING.store(false, Relaxed);
+    });
+    if started.is_err() {
+        RUNNING.store(false, Relaxed);
+    }
 }
 /// The regions at host addresses named in the line, largest first.
 const BIGGEST: usize = 4;
@@ -407,13 +466,25 @@ mod b14_tests {
         assert!(walk_asked(Some(std::ffi::OsStr::new("1"))));
     }
 
-    /// B.14: B.13 run 074818's figures: 20,721 MB private, the title's 4,679 MB of pages and
-    /// 3,088 MB committed; never more than all of it.
+    /// B.15: B.13 run 074818's figures: 20,721 MB private, the title's 3,088 MB committed (its
+    /// 4,679 MB of pages are sections, not private); never more than all of it.
     #[test]
     fn the_title_and_the_rest_add_up() {
-        assert_eq!(title_host_split(20_721, 4_679, 3_088), [7_767, 12_954]);
-        assert_eq!(title_host_split(5_000, 4_679, 3_088), [5_000, 0]);
-        assert_eq!(title_host_split(0, 0, 0), [0, 0]);
+        assert_eq!(title_host_split(20_721, 3_088), [3_088, 17_633]);
+        assert_eq!(title_host_split(2_000, 3_088), [2_000, 0]);
+        assert_eq!(title_host_split(0, 0), [0, 0]);
+    }
+
+    /// B.15: the heap compacted only every 10 to 600 s when asked (`VICTORY_HEAP_COMPACT_S`).
+    #[test]
+    fn compaction_only_when_asked() {
+        use super::compact_every_of;
+        assert_eq!(compact_every_of(None), 0);
+        assert_eq!(compact_every_of(Some("0")), 0);
+        assert_eq!(compact_every_of(Some("5")), 0);
+        assert_eq!(compact_every_of(Some("60")), 60_000);
+        assert_eq!(compact_every_of(Some(" 600 ")), 600_000);
+        assert_eq!(compact_every_of(Some("601")), 0);
     }
 }
 

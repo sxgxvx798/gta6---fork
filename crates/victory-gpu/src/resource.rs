@@ -6055,6 +6055,28 @@ pub(crate) fn at_title_address(this: This) -> bool {
     !this.is_null() && matches!(resource(this).backing, Backing::Address(_))
 }
 
+/// B.15 (`VICTORY_NEUTRAL_DEFAULT_VIEW`): the shader view dimension (`D3D12_SRV_DIMENSION`) of
+/// the view a title makes of texture `this` without a description: its whole, as the resource
+/// is. `None` for buffers, multisampled textures and anything else.
+pub(crate) fn default_srv_dimension(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let d = resource(this).desc;
+    srv_dimension_of(d.dimension, d.depth_or_array_size, d.sample_count)
+}
+
+/// [`default_srv_dimension`] of a resource's dimension (`D3D12_RESOURCE_DIMENSION`), depth or
+/// array size and sample count: 1D 2 (array 3), 2D 4 (array 5), 3D 8.
+pub(crate) fn srv_dimension_of(dimension: u32, depth_or_array: u16, samples: u32) -> Option<u32> {
+    match dimension {
+        2 => Some(if depth_or_array > 1 { 3 } else { 2 }),
+        3 if samples <= 1 => Some(if depth_or_array > 1 { 5 } else { 4 }),
+        4 => Some(8),
+        _ => None,
+    }
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

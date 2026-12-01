@@ -366,6 +366,44 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// `VICTORY_SUBMIT_PARALLEL=<threads>` (unset, 0 or 1: off, the default):
+/// the write-watch askings of a submission's one asking
+/// ([`crate::watch::ask_once`] and what it asks after) are cut into disjoint
+/// parts and asked over that many threads, the asking one among them (at
+/// most 16), on [`each_split`]'s threads; the answers are joined in order
+/// before the journal is told, as one thread would tell it. Unless
+/// `VICTORY_WIDE_THREADS` says otherwise, the threads kept for refreshes
+/// (`crate::shadow::wide_threads`) are at least that many too. 0 when off.
+pub(crate) fn submit_parallel() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SUBMIT_PARALLEL").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        let n = if n < 2 { 0 } else { n.min(16) };
+        if n > 0 {
+            tracing::info!(
+                "a submission's write-watch askings and refreshes are spread over {n} threads, the asking one among them \
+                 (VICTORY_SUBMIT_PARALLEL={n})"
+            );
+        }
+        n
+    })
+}
+
+/// [`Pool::each`] on threads kept for [`submit_parallel`]'s askings (that
+/// many with the calling thread; 4 if called with the switch off, which only
+/// tests do).
+pub(crate) fn each_split(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = match submit_parallel() {
+            0 => 4,
+            n => n,
+        };
+        Pool::new("victory-split", threads)
+    })
+    .each(count, f);
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as

@@ -384,6 +384,67 @@ if defined V5B_NEUTRAL_CLEAR set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_NEUTRAL_
 if defined V5B_STAGE_MB set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_TEXTURE_STAGE_MB=%V5B_STAGE_MB%"
 if defined V5B_CATCHUP set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_TEXTURE_CATCHUP=%V5B_CATCHUP%"
 if defined V5B_SMALL_WHEN_FULL set "V5B_B14_AB=%V5B_B14_AB% --set VICTORY_SMALL_WHEN_FULL=%V5B_SMALL_WHEN_FULL%"
+
+rem B.15 (EXPERIMENTAL, empty unless V5B_B15 is set before a launcher: STABLE,
+rem B.11-B.14 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B15_COPY_MS_AND_LAYER_RAM_ATTACK.md.
+rem   V5B_B15=1  CPU + visual + RAM counters (no heap compaction):
+rem     CPU (upstream PRs, all their own switches, off in the base):
+rem       HEAP_ASK_LINES=1       heap rounds ask the write watch only for the
+rem                              lines written since (#4653; 28 ms a frame of
+rem                              asking measured there).
+rem       DECLARED_INDEX=1       large copy plans: declared buffers in a hash
+rem                              set, not a linear search per range (#4394).
+rem       COPY_RANGES_STACK=1    descriptor copies of <=16 ranges on the stack
+rem                              (#4444).
+rem       TEXBACK_BATCH=1        a flight's texture read-backs landed together,
+rem                              duplicates dropped, on several threads (#4682).
+rem       FLUSH_FAST_NOOP=1 + FLUSH_FAST_NOOP_V2=1  refreshes known to copy
+rem                              nothing dropped early (#4774).
+rem       COPIES_FILLS_FAST=1    fills split by bytes over threads, send_copied
+rem                              without the pending lock when none (#4757).
+rem       WATCH_FAST_JOURNAL=1   no dead BTreeMap writes in the journal (#4757).
+rem     visual:
+rem       NEUTRAL_DEFAULT_VIEW=1 a slot whose view has no description gets the
+rem                              gray stand-in, not a null view (black).
+rem       FROM_BASE_ALL=1        cube/3D/1D views of a copy begun at a later
+rem                              level are shifted too (before: past its end).
+rem     RAM:
+rem       HEAP_COUNT=1           the layer's Rust blocks counted (b_rust_*_mb);
+rem                              environment AND --set (read at the first
+rem                              allocation).
+rem       LOWSPEC_SNAPSHOT_MB=128  idle snapshot buffers kept: 128 MB, not 512.
+rem   V5B_B15=2  CPU only.   V5B_B15=3  RAM only (+ HEAP_COMPACT_S=60).
+rem   V5B_B15=4  visual only.   V5B_B15=5  nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B15_AB (last on
+rem the command line, so these win):
+rem   V5B_SUBMIT_PARALLEL=4   write-watch askings over 4 threads (#4576).
+rem   V5B_HEAP_COMPACT_S=60   compact the process heap every 60 s (10-600;
+rem                           ALLOCATOR=system only; locks the heap meanwhile:
+rem                           see b_heap_compact_ms).
+rem   V5B_SNAPSHOT_MB=64      another cap for the idle snapshot buffers.
+rem   V5B_WINDOW_KB=1024      windows of asks with a length on a 1 MiB grid
+rem                           (base switch; the same memory may then lie in
+rem                           two windows: watch for wrong colours).
+rem   V5B_ASK_LINES=0  V5B_TEXBACK_BATCH=0  V5B_FAST_NOOP=0  V5B_FILLS_FAST=0
+rem                           one of B.15's CPU switches off again.
+set "V5B_B15_CPU=--set VICTORY_HEAP_ASK_LINES=1 --set VICTORY_DECLARED_INDEX=1 --set VICTORY_COPY_RANGES_STACK=1 --set VICTORY_TEXBACK_BATCH=1 --set VICTORY_FLUSH_FAST_NOOP=1 --set VICTORY_FLUSH_FAST_NOOP_V2=1 --set VICTORY_COPIES_FILLS_FAST=1 --set VICTORY_WATCH_FAST_JOURNAL=1"
+set "V5B_B15_VIS=--set VICTORY_NEUTRAL_DEFAULT_VIEW=1 --set VICTORY_FROM_BASE_ALL=1"
+set "V5B_B15_RAM=--set VICTORY_HEAP_COUNT=1 --set VICTORY_LOWSPEC_SNAPSHOT_MB=128"
+set "V5B_B15_SET="
+if "%V5B_B15%"=="1" set "V5B_B15_SET=%V5B_B15_CPU% %V5B_B15_VIS% %V5B_B15_RAM%"
+if "%V5B_B15%"=="2" set "V5B_B15_SET=%V5B_B15_CPU%"
+if "%V5B_B15%"=="3" set "V5B_B15_SET=%V5B_B15_RAM% --set VICTORY_HEAP_COMPACT_S=60"
+if "%V5B_B15%"=="4" set "V5B_B15_SET=%V5B_B15_VIS%"
+set "V5B_B15_AB="
+if defined V5B_SUBMIT_PARALLEL set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_SUBMIT_PARALLEL=%V5B_SUBMIT_PARALLEL%"
+if defined V5B_HEAP_COMPACT_S set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_HEAP_COMPACT_S=%V5B_HEAP_COMPACT_S%"
+if defined V5B_SNAPSHOT_MB set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_LOWSPEC_SNAPSHOT_MB=%V5B_SNAPSHOT_MB%"
+if defined V5B_WINDOW_KB set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_WINDOW_KB=%V5B_WINDOW_KB%"
+if defined V5B_ASK_LINES set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_HEAP_ASK_LINES=%V5B_ASK_LINES%"
+if defined V5B_TEXBACK_BATCH set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_TEXBACK_BATCH=%V5B_TEXBACK_BATCH%"
+if defined V5B_FAST_NOOP set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_FLUSH_FAST_NOOP=%V5B_FAST_NOOP% --set VICTORY_FLUSH_FAST_NOOP_V2=%V5B_FAST_NOOP%"
+if defined V5B_FILLS_FAST set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_COPIES_FILLS_FAST=%V5B_FILLS_FAST%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

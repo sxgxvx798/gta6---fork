@@ -1897,6 +1897,51 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "CPU membership measurement; run optimized with --ignored --nocapture"]
+    fn measure_large_buffer_membership_index() {
+        use std::{hint::black_box, time::Instant};
+        for count in [32usize, 64, 1024, 8192] {
+            let declared: Vec<usize> = (0..count).map(|i| 0x10000 + i * 64).collect();
+            let looked: Vec<_> = (0..count).map(|i| (0x10000 + (i * 47 % (count * 2)) * 64, i)).collect();
+            let expected: Vec<_> = looked.iter().filter(|(key, _)| !declared.contains(key)).copied().collect();
+            let loops = if count >= 8192 { 8 } else { 100 };
+            let began = Instant::now();
+            for _ in 0..loops {
+                let (declared, looked) = (black_box(&declared), black_box(&looked));
+                let actual: Vec<_> = looked.iter().filter(|(key, _)| !declared.contains(key)).copied().collect();
+                assert_eq!(black_box(actual), expected);
+            }
+            let linear_ns = began.elapsed().as_nanos() as f64 / loops as f64;
+            let began = Instant::now();
+            for _ in 0..1000 {
+                let (declared, looked) = (black_box(&declared), black_box(&looked));
+                let index = super::large_identity_index(declared.len(), looked.len(), declared.iter().copied());
+                let actual: Vec<_> = looked.iter().filter(|(key, _)| !index.as_ref().map_or_else(|| declared.contains(key), |set| set.contains(key))).copied().collect();
+                assert_eq!(black_box(actual), expected);
+            }
+            let indexed_ns = began.elapsed().as_nanos() as f64 / 1000.0;
+            println!("identities={count}, linear_ns={linear_ns:.0}, indexed_including_build_ns={indexed_ns:.0}");
+        }
+    }
+
+    #[test]
+    fn indexed_buffer_membership_matches_linear_filter_with_duplicate_ranges() {
+        for count in [0, 1, 32, 33, 256, 2048] {
+            let declared: Vec<usize> = (0..count).map(|i| 0x10000 + (i % 701) * 64).collect();
+            for looked_count in [0, 1, 8, 9, 64, 1024, 4096] {
+                // Distinct bounds on repeated identities must survive in
+                // their original order whenever that identity is absent.
+                let looked: Vec<_> = (0..looked_count).map(|i| (0x10000 + ((i * 47) % 1103) * 64, i, i + 7)).collect();
+                let index = super::large_identity_index(declared.len(), looked.len(), declared.iter().copied());
+                assert_eq!(index.is_some(), count > 32 && looked_count > 8);
+                let expected: Vec<_> = looked.iter().filter(|(key, _, _)| !declared.contains(key)).copied().collect();
+                let actual: Vec<_> = looked.iter().filter(|(key, _, _)| !index.as_ref().map_or_else(|| declared.contains(key), |set| set.contains(key))).copied().collect();
+                assert_eq!(actual, expected, "declared={count},looked={looked_count}");
+            }
+        }
+    }
+
+    #[test]
     fn mapped_barrier_coalesces_concurrent_waiters() {
         use std::sync::{
             Arc, Barrier,
@@ -2655,6 +2700,20 @@ mod prelude_tests {
         assert!(all_unique_ptrs(&[1]));
         assert!(all_unique_ptrs(&[30, 10, 20, 40]));
         assert!(!all_unique_ptrs(&[10, 20, 10, 30]));
+    }
+
+    #[test]
+    fn update_clean_interval_never_bridges_unchecked_gaps() {
+        let mut cur = (0usize, 100usize);
+        // Adjacent merges cleanly
+        super::update_clean_interval(&mut cur, 100, 150);
+        assert_eq!(cur, (0, 150));
+        // Disjoint smaller interval must NOT bridge [150, 200)
+        super::update_clean_interval(&mut cur, 200, 250);
+        assert_eq!(cur, (0, 150));
+        // Disjoint wider interval replaces without bridging
+        super::update_clean_interval(&mut cur, 300, 600);
+        assert_eq!(cur, (300, 600));
     }
 }
 
@@ -5333,6 +5392,10 @@ enum CardDeclared<'a> {
 }
 
 impl CardDeclared<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Borrowed(slice) => slice.len(), Self::Owned(vec) => vec.len() }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             Self::Borrowed(slice) => !slice.iter().any(|(shadow, _)| shadow.carded()),
@@ -5353,6 +5416,25 @@ impl CardDeclared<'_> {
     }
 }
 
+type IdentityIndex = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// Large plans used one linear declared-buffer search for every looked-at
+/// range, repeatedly walking thousands of Arc identities. Only accelerate
+/// membership: the original iterator still supplies order, duplicates and
+/// range bounds, and the declared Arcs stay alive throughout the lookup.
+///
+/// B.15: only with `VICTORY_DECLARED_INDEX=1` (upstream PR #4394; off: the linear look, as before).
+fn large_identity_index(declared: usize, looked: usize, keys: impl Iterator<Item = usize>) -> Option<IdentityIndex> {
+    (declared > 32 && looked > 8).then(|| keys.collect())
+}
+
+/// `VICTORY_DECLARED_INDEX=1` (RTX 5060 low-memory fork, B.15, after upstream PR #4394): a
+/// large plan's look-only ranges are matched against its declared buffers through a hash set
+/// ([`large_identity_index`]) instead of a linear search each. The same ranges, in the same order.
+fn declared_index() -> bool {
+    crate::asked_for!("VICTORY_DECLARED_INDEX")
+}
+
 /// Look-only picked ranges passed from [`Host::card_take`] to
 /// [`Host::card_record`].
 enum CardLooked<'a> {
@@ -5363,7 +5445,7 @@ enum CardLooked<'a> {
 impl CardLooked<'_> {
     fn is_empty(&self, declared: &CardDeclared<'_>) -> bool {
         match self {
-            Self::Borrowed(slice) => !slice.iter().any(|l| !declared.contains_shadow(&l.0)),
+            Self::Borrowed(_) => self.iter(declared).next().is_none(),
             Self::Owned(vec) => vec.is_empty(),
         }
     }
@@ -5373,7 +5455,13 @@ impl CardLooked<'_> {
             Self::Borrowed(slice) => (*slice, true),
             Self::Owned(vec) => (vec.as_slice(), false),
         };
-        slice.iter().filter(move |l| !filter_declared || !declared.contains_shadow(&l.0))
+        let index = if filter_declared && declared_index() {
+            large_identity_index(declared.len(), slice.len(), declared.iter().map(|(s, _)| std::sync::Arc::as_ptr(s) as usize))
+        } else { None };
+        slice.iter().filter(move |l| !filter_declared || !index.as_ref().map_or_else(
+            || declared.contains_shadow(&l.0),
+            |index| index.contains(&(std::sync::Arc::as_ptr(&l.0) as usize)),
+        ))
     }
 }
 
@@ -7793,9 +7881,17 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    if crate::texback::batch_on() {
+        crate::texback::land_batch(&list.deferred().texture_backs);
+    } else {
+        for back in &list.deferred().texture_backs {
+            crate::texback::land(back);
+        }
     }
+    read_back_rows(list);
+}
+
+fn read_back_rows(list: &HostList) {
     for (buffer, at, shape) in &list.deferred().backs {
         let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
         let stride = row.next_multiple_of(256);
@@ -8296,7 +8392,7 @@ impl Host {
             CardLooked::Owned(Vec::new())
         } else {
             CardLooked::Owned(
-                picked.looked.iter().filter(|l| !card_declared.contains_shadow(&l.0)).cloned().collect(),
+                CardLooked::Borrowed(&picked.looked).iter(&card_declared).cloned().collect(),
             )
         };
         self.card_take_prepared(card_declared, looked, order)
@@ -9491,8 +9587,30 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    let mut tex_backs = Vec::new();
+                    // B.15 (`VICTORY_TEXBACK_BATCH=1`, upstream PR #4682): the flight's texture
+                    // read-backs landed together, deduplicated and on several threads; off: each
+                    // list's as before.
+                    let batch = crate::texback::batch_on();
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        if !batch {
+                            read_backs(flight.lists[i].host());
+                            continue;
+                        }
+                        let host_list = flight.lists[i].host();
+                        {
+                            let mut deferred = host_list.deferred();
+                            if !deferred.texture_backs.is_empty() {
+                                tex_backs.append(&mut deferred.texture_backs);
+                            }
+                        }
+                        read_back_rows(host_list);
+                    }
+                    if !tex_backs.is_empty() {
+                        crate::texback::land_batch(&tex_backs);
+                        for back in tex_backs {
+                            back.recycle();
+                        }
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -10499,6 +10617,7 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        batch.begin_kept_ahead();
         next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -10539,6 +10658,7 @@ impl Host {
         batch.fill();
         next("submit: the last refreshes");
         batch.flush();
+        batch.invalidate_kept_ahead();
         crate::watch::ask_once_end();
         split.part(2);
         next("submit: snapshots");
@@ -13144,6 +13264,7 @@ impl HostList {
                         (started, len)
                     } else if wide_fills() {
                         batch.fills.push((dst, src, len));
+                        batch.fill_bytes = batch.fill_bytes.saturating_add(len);
                         bytes += len as u64;
                         continue;
                     } else {
@@ -13153,7 +13274,7 @@ impl HostList {
                     }
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -13161,6 +13282,9 @@ impl HostList {
                     batch.fill();
                     if free {
                         batch.title_written();
+                    }
+                    if copies_fills_fast_on() {
+                        started = std::time::Instant::now();
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -13201,6 +13325,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        batch.invalidate_kept_ahead();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -13317,6 +13442,12 @@ static AMONG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::At
 /// reads a submission, for the frame line's split of the submitting thread
 /// ([`submit_split_line`]).
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// B.15 (telemetry CSV, `b_sub_*`): [`SPLIT`] as it stands, nanoseconds since the last frame-rate
+/// line (read before [`submit_split_line`] takes it).
+pub(crate) fn split_now() -> [u64; 16] {
+    std::array::from_fn(|i| SPLIT[i].load(Ordering::Relaxed))
+}
 
 /// [`SPLIT`]'s parts of a published submission done by the thread that sends
 /// it ([`Host::send_published`]), apart from the submitting thread's: what
@@ -13654,6 +13785,8 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// Total bytes across `fills` (O(1) threshold check for `VICTORY_COPIES_FILLS_FAST=1`).
+    fill_bytes: usize,
     /// One CPU copy waiting for the next step, so adjacent copies in this
     /// and the next list can be made by one `copy_mapped` call.
     copy: Option<(usize, usize, usize)>,
@@ -13666,6 +13799,18 @@ struct Batch {
     ahead: ByCopy<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
+    /// Reusable snapshot of `watch`'s `OWNED` ranges per submission (`VICTORY_FLUSH_FAST_NOOP_V2=1`).
+    owned_snap: Vec<(usize, usize)>,
+    /// Whether `ahead_snap` is valid for the current `ask_once` submission (`VICTORY_FLUSH_FAST_NOOP=1`).
+    ahead_snap_valid: bool,
+    /// Whether `Batch::add` may skip no-op spans immediately against `ahead_snap` (`VICTORY_FLUSH_FAST_NOOP=1`).
+    fast_noop_ready: bool,
+    /// Whether `VICTORY_FLUSH_FAST_NOOP_V2=1` is active for this submission (pre-sifted `spans`, `owned_snap`, `last_clean`).
+    fast_noop_v2: bool,
+    /// 1-entry register cache `(shadow_key, from, to)` for consecutive clean `Step::Refresh`es.
+    last_clean: (usize, usize, usize),
+    /// No-op spans skipped early in `Batch::add` since the last `flush()` (folded into `FLUSHES[1..=2]`).
+    fast_noop_skipped: u64,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -13746,6 +13891,39 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+}
+
+/// Opt-in early no-op filtering and per-submission `ahead_snap` caching in
+/// `Batch::add` / `Batch::flush_all` (`VICTORY_FLUSH_FAST_NOOP=1`; off by default):
+/// avoids cloning `Arc<Shadow>`, inserting into `Batch::index`, re-locking
+/// `watch::JOURNAL`, and waking `wide_each_scoped` for the ~92% no-op spans
+/// across ~42 flushes/frame.
+fn flush_fast_noop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_FAST_NOOP"))
+}
+
+/// Opt-in next step over `VICTORY_FLUSH_FAST_NOOP=1` (`VICTORY_FLUSH_FAST_NOOP_V2=1`;
+/// off by default): snapshots `watch::OWNED` once per submission, checks
+/// `ahead_contains` before `published`/`owned` (zero `OWNED.read()` RwLock and
+/// single `tell_watch()` per submission), pre-sifts unique clean `self.spans`
+/// into `self.ahead`, and adds a 1-entry `last_clean` cache in `Batch::add`.
+fn flush_fast_noop_v2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_FAST_NOOP_V2"))
+}
+
+/// Safely updates a cached clean interval `(from, to)` with a newly verified
+/// clean interval `(address, end)`: merges only when overlapping/adjacent,
+/// never bridging an unchecked gap.
+#[inline]
+fn update_clean_interval(cur: &mut (usize, usize), address: usize, end: usize) {
+    if address <= cur.1 && end >= cur.0 {
+        cur.0 = cur.0.min(address);
+        cur.1 = cur.1.max(end);
+    } else if end.saturating_sub(address) >= cur.1.saturating_sub(cur.0) {
+        *cur = (address, end);
+    }
 }
 
 /// With very many refreshes in front of a submission, those known to copy
@@ -14021,6 +14199,15 @@ mod written_spans_tests {
     }
 }
 
+/// Enables byte-balanced parallel `Batch::fill()` (>= 256 KiB or >= 96 fills,
+/// splitting large fills into 128 KiB disjoint chunks), range-filtered `CARDED`
+/// lookup in `shadow::send_copied`, and non-double-counted `Step::Placed`
+/// timing (`VICTORY_COPIES_FILLS_FAST=1`; off by default).
+fn copies_fills_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COPIES_FILLS_FAST"))
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -14070,10 +14257,16 @@ impl Batch {
         self.forwards.clear();
         self.kept.clear();
         self.fills.clear();
+        self.fill_bytes = 0;
         self.forwards.clear();
         self.kept.clear();
         self.ahead.clear();
         self.front = false;
+        self.ahead_snap_valid = false;
+        self.fast_noop_ready = false;
+        self.fast_noop_v2 = false;
+        self.last_clean = (0, 0, 0);
+        self.fast_noop_skipped = 0;
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
@@ -14151,11 +14344,88 @@ impl Batch {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
 
+    /// Snapshots `watch::ahead` (and `watch::OWNED` + pre-sifted clean `spans`
+    /// under `VICTORY_FLUSH_FAST_NOOP_V2=1`) once for the entire `ask_once` submission.
+    fn begin_kept_ahead(&mut self) {
+        self.fast_noop_skipped = 0;
+        self.last_clean = (0, 0, 0);
+        let v2 = flush_fast_noop_v2_on();
+        if (flush_fast_noop_on() || v2)
+            && crate::watch::light()
+            && crate::watch::is_kept()
+            && !crate::shadow::new_batch()
+        {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ahead_snap_valid = true;
+            self.fast_noop_ready = true;
+            self.fast_noop_v2 = v2;
+            if v2 {
+                crate::heap_hooks::tell_watch();
+                crate::watch::owned_snapshot_into(&mut self.owned_snap);
+                if !refresh_front() && !self.spans.is_empty() {
+                    let ahead_snap = &self.ahead_snap;
+                    let owned_snap = &self.owned_snap;
+                    for (shadow, from, to) in &self.spans {
+                        if *from < *to
+                            && shadow.nothing_new_with_owned(ahead_snap, owned_snap, *from, *to - *from)
+                        {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            self.ahead.insert(key, (*from, *to));
+                        }
+                    }
+                }
+            }
+        } else {
+            self.ahead_snap_valid = false;
+            self.fast_noop_ready = false;
+            self.fast_noop_v2 = false;
+        }
+    }
+
+    fn invalidate_kept_ahead(&mut self) {
+        self.ahead_snap_valid = false;
+        self.fast_noop_ready = false;
+        self.fast_noop_v2 = false;
+        self.last_clean = (0, 0, 0);
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.fast_noop_v2
+            && key == self.last_clean.0
+            && self.last_clean.1 <= address
+            && end <= self.last_clean.2
+        {
             return;
+        }
+        if let Some(&(from, to)) = self.ahead.get(&key)
+            && from <= address
+            && end <= to
+        {
+            if self.fast_noop_v2 {
+                self.last_clean = (key, from, to);
+            }
+            return;
+        }
+        if self.fast_noop_ready {
+            let noop = if self.fast_noop_v2 {
+                shadow.nothing_new_with_owned(&self.ahead_snap, &self.owned_snap, address, len)
+            } else {
+                shadow.nothing_new_with(&self.ahead_snap, address, len)
+            };
+            if noop {
+                let entry = self
+                    .ahead
+                    .entry(key)
+                    .and_modify(|cur| update_clean_interval(cur, address, end))
+                    .or_insert((address, end));
+                if self.fast_noop_v2 {
+                    self.last_clean = (key, entry.0, entry.1);
+                }
+                self.fast_noop_skipped += 1;
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -14175,7 +14445,11 @@ impl Batch {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            self.ahead.remove(&key);
+            if self.last_clean.0 == key {
+                self.last_clean = (0, 0, 0);
+            }
         }
         if self.refreshes.is_empty() {
             return;
@@ -14189,7 +14463,13 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let same = crate::watch::light()
+            && if self.fast_noop_v2 {
+                shadow.nothing_new_with_owned(&self.ahead_snap, &self.owned_snap, from, to - from)
+            } else {
+                shadow.nothing_new(from, to - from)
+            };
+        if !same {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -14223,6 +14503,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.invalidate_kept_ahead();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -14286,7 +14567,7 @@ impl Batch {
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
         let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
-        if !batch && !self.front_spans.is_empty() {
+        if !batch && !self.front_spans.is_empty() && !(self.ahead_snap_valid && kept) {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
         let mut all = 0usize;
@@ -14421,14 +14702,33 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
-        for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
-        }
         let started = std::time::Instant::now();
-        if !due.is_empty() {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        if self.fast_noop_v2 && self.ahead_snap_valid {
             let ahead_snap = &self.ahead_snap;
-            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            let owned_snap = &self.owned_snap;
+            let mut next_due = Vec::with_capacity(due.len());
+            for (shadow, from, to) in due {
+                let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                if self.ahead.get(&key).is_some_and(|&(a, b)| a <= from && to <= b) {
+                    continue;
+                }
+                self.ahead.insert(key, (from, to));
+                if !shadow.nothing_new_with_owned(ahead_snap, owned_snap, from, to - from) {
+                    next_due.push((shadow, from, to));
+                }
+            }
+            due = next_due;
+        } else {
+            for (shadow, from, to) in &due {
+                self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            }
+            if !due.is_empty() {
+                if !(self.ahead_snap_valid && crate::watch::is_kept()) {
+                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                }
+                let ahead_snap = &self.ahead_snap;
+                due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            }
         }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
@@ -14465,6 +14765,9 @@ impl Batch {
     /// Makes the pending CPU copy and updates the same bookkeeping as one
     /// `Step::Copy`, once for the whole contiguous range.
     fn flush_copy(&mut self) {
+        if self.copy.is_some() {
+            self.invalidate_kept_ahead();
+        }
         let Some((dst, src, len)) = self.copy.take() else {
             return;
         };
@@ -14493,7 +14796,69 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        let total_bytes = std::mem::take(&mut self.fill_bytes);
+        if copies_fills_fast_on() && (self.fills.len() >= FEW || total_bytes >= (256 << 10)) {
+            const CHUNK_BYTES: usize = 128 << 10;
+            thread_local! {
+                static FILL_SCRATCH: std::cell::RefCell<(Vec<(usize, usize, usize)>, Vec<(usize, usize)>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            FILL_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (ref mut pieces, ref mut tasks) = *scratch;
+                pieces.clear();
+                tasks.clear();
+                let mut task_start = 0usize;
+                let mut task_bytes = 0usize;
+                for &(dst, src, len) in &self.fills {
+                    if len == 0 {
+                        continue;
+                    }
+                    if len > CHUNK_BYTES {
+                        if task_start < pieces.len() {
+                            tasks.push((task_start, pieces.len()));
+                            task_bytes = 0;
+                        }
+                        let mut off = 0usize;
+                        while off < len {
+                            let take = (len - off).min(CHUNK_BYTES);
+                            let idx = pieces.len();
+                            pieces.push((dst + off, src + off, take));
+                            tasks.push((idx, idx + 1));
+                            off += take;
+                        }
+                        task_start = pieces.len();
+                    } else {
+                        if task_start < pieces.len() && task_bytes + len > CHUNK_BYTES {
+                            tasks.push((task_start, pieces.len()));
+                            task_start = pieces.len();
+                            task_bytes = 0;
+                        }
+                        pieces.push((dst, src, len));
+                        task_bytes += len;
+                    }
+                }
+                if task_start < pieces.len() {
+                    tasks.push((task_start, pieces.len()));
+                }
+                let pieces = &*pieces;
+                let tasks = &*tasks;
+                if tasks.len() > 1 {
+                    crate::shadow::wide_each_scoped(tasks.len(), 1, &|lo, hi| {
+                        for &(p_lo, p_hi) in &tasks[lo..hi] {
+                            for &(dst, src, len) in &pieces[p_lo..p_hi] {
+                                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                            }
+                        }
+                    });
+                } else {
+                    for &(dst, src, len) in pieces {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                }
+            });
+            self.fills.clear();
+        } else if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
@@ -14536,15 +14901,24 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        let early_skipped = std::mem::take(&mut self.fast_noop_skipped);
         if self.refreshes.is_empty() {
+            if early_skipped != 0 {
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(early_skipped, Ordering::Relaxed);
+                FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+            }
             return;
         }
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
+        let (began, all) = (std::time::Instant::now(), self.refreshes.len() as u64 + early_skipped);
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all, Ordering::Relaxed);
+        if early_skipped != 0 {
+            FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+        }
     }
 
     fn flush_all(&mut self) {
@@ -14557,16 +14931,18 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
-        let mut snapped = false;
-        if light && (self.refreshes.len() <= FEW || batch) {
+        let mut snapped = self.ahead_snap_valid && kept;
+        if light && !self.fast_noop_ready && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
             } else {
-                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-                snapped = true;
+                if !snapped {
+                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                    snapped = true;
+                }
                 let ahead_snap = &self.ahead_snap;
                 self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
@@ -14581,7 +14957,7 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // With an asking kept for the whole submission, the parallel update
         // does the no-op checks itself (PR 3762).
-        let sifted = many && !batch && flush_sift() && (!kept || !wide_refresh());
+        let sifted = many && !batch && !self.fast_noop_ready && flush_sift() && (!kept || !wide_refresh());
         if sifted {
             let started = std::time::Instant::now();
             if !snapped {
@@ -14622,7 +14998,7 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
-        let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
+        let check_noop = light && !self.fast_noop_ready && self.refreshes.len() > FEW && !sifted && !batch;
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -16382,6 +16758,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        crate::watch::split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
@@ -16488,6 +16865,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            crate::procmem::compact_tick();
             crate::hwrt::report_line(frames);
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);

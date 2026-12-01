@@ -9,6 +9,8 @@
 `crates/victory-shader` не тронут. `VICTORY_TRANSLATOR` = `7ff85b12936e93f69f07941fe030b7a316b1232d759aaa2e34b8644d6964148f`. Ключ кэша шейдеров (`KEYED` в `shader_cache.rs`) не менялся, так что `cache-v5b` остаётся валидным.
 Все новые механизмы выключены по умолчанию. Включаются только из `PLAY_B_EXPERIMENTAL_B14.cmd` (`V5B_B14`). STABLE, DIAGNOSTIC и лаунчеры B.11–B.13 ведут себя как раньше. Единственное исключение описано в §2: из `V5B_B12=1/2/3/5` убран `PROCESS_HEAPS`.
 
+> **Поправка B.15.** Деление «тайтл / слой» из §2 неверно: физические страницы тайтла (4 679 MB) — секции page file, они не входят в private bytes. В private у тайтла только его committed (3 088 MB), остальное ≈ 17.6 GB. Исправлено в B.15 (`title_host_split`, колонка `b_title_sections_mb`), см. [B15_COPY_MS_AND_LAYER_RAM_ATTACK.md](B15_COPY_MS_AND_LAYER_RAM_ATTACK.md).
+
 ## Коротко
 
 1. **RAM-рентген тормозил сам себя.**

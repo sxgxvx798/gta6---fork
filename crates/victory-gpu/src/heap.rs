@@ -23,7 +23,7 @@
 //! changes, so every block is released to the allocator that made it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// 0: not chosen yet; [`MIMALLOC`]; [`SYSTEM`].
 static CHOICE: AtomicU8 = AtomicU8::new(0);
@@ -61,8 +61,70 @@ fn choice() -> u8 {
     // The first call is made before any other thread runs Rust code; were
     // two to race here, both read the same environment and choose alike.
     let c = if system_asked() { SYSTEM } else { MIMALLOC };
+    COUNTING.store(count_asked(), Ordering::Relaxed);
     CHOICE.store(c, Ordering::Relaxed);
     c
+}
+
+/// B.15 (RTX 5060 low-memory fork): whether the blocks are counted (`VICTORY_HEAP_COUNT=1` in the
+/// environment before the start; off by default), chosen with the allocator.
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Bytes of the blocks alive, in [`STRIPES`] counters (a thread adds to the one its stack picks,
+/// so that threads do not fight over one line), and of those of [`BIG`] bytes or more.
+/// Wrapping: a block freed on another thread than made it subtracts from another stripe; only the
+/// sum means anything.
+#[repr(align(64))]
+struct Stripe([AtomicU64; 2]);
+const STRIPES: usize = 16;
+static LIVE: [Stripe; STRIPES] = [const { Stripe([const { AtomicU64::new(0) }; 2]) }; STRIPES];
+/// A block this large is a big one (tables, snapshots, translated shaders, bit sets).
+const BIG: usize = 1 << 20;
+
+/// Whether `VICTORY_HEAP_COUNT` is `1`, read without allocating.
+#[cfg(windows)]
+fn count_asked() -> bool {
+    let mut value = [0u8; 4];
+    // SAFETY: a NUL-terminated name and a buffer of the length given.
+    let len = unsafe { GetEnvironmentVariableA(c"VICTORY_HEAP_COUNT".as_ptr().cast(), value.as_mut_ptr(), value.len() as u32) };
+    len == 1 && value[0] == b'1'
+}
+
+#[cfg(not(windows))]
+fn count_asked() -> bool {
+    false
+}
+
+/// The stripe of the calling thread: by its stack's address.
+#[inline]
+fn stripe() -> &'static Stripe {
+    let here = 0u8;
+    &LIVE[(std::ptr::addr_of!(here) as usize >> 16) % STRIPES]
+}
+
+/// `size` bytes made (`made`) or freed.
+#[inline]
+fn count(size: usize, made: bool) {
+    if !COUNTING.load(Ordering::Relaxed) {
+        return;
+    }
+    let s = stripe();
+    let add = |i: usize| {
+        if made {
+            s.0[i].fetch_add(size as u64, Ordering::Relaxed);
+        } else {
+            s.0[i].fetch_sub(size as u64, Ordering::Relaxed);
+        }
+    };
+    add(0);
+    if size >= BIG {
+        add(1);
+    }
+}
+
+/// The blocks' bytes alive, and of those of 1 MiB or more ([`COUNTING`]; zeros without it).
+pub(crate) fn live() -> [u64; 2] {
+    std::array::from_fn(|i| LIVE.iter().fold(0u64, |sum, s| sum.wrapping_add(s.0[i].load(Ordering::Relaxed))))
 }
 
 /// Whether the Windows heap was chosen (`VICTORY_ALLOCATOR=system`), once a
@@ -80,25 +142,39 @@ unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.alloc(layout) } else { System.alloc(layout) } }
+        let at = unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.alloc(layout) } else { System.alloc(layout) } };
+        if !at.is_null() {
+            count(layout.size(), true);
+        }
+        at
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.alloc_zeroed(layout) } else { System.alloc_zeroed(layout) } }
+        let at = unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.alloc_zeroed(layout) } else { System.alloc_zeroed(layout) } };
+        if !at.is_null() {
+            count(layout.size(), true);
+        }
+        at
     }
 
     #[inline]
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on; the block came from the same allocator.
         unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.dealloc(at, layout) } else { System.dealloc(at, layout) } }
+        count(layout.size(), false);
     }
 
     #[inline]
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on; the block came from the same allocator.
-        unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.realloc(at, layout, size) } else { System.realloc(at, layout, size) } }
+        let more = unsafe { if choice() == MIMALLOC { mimalloc::MiMalloc.realloc(at, layout, size) } else { System.realloc(at, layout, size) } };
+        if !more.is_null() {
+            count(layout.size(), false);
+            count(size, true);
+        }
+        more
     }
 }
 

@@ -2879,6 +2879,45 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     }
 }
 
+/// `VICTORY_COPY_RANGES_STACK=1` (RTX 5060 low-memory fork, B.15, upstream PR #4444; off: a
+/// `Vec` each, as before).
+fn copy_ranges_stack() -> bool {
+    crate::asked_for!("VICTORY_COPY_RANGES_STACK")
+}
+
+/// Snapshots `(start, count)` descriptor-copy ranges on the stack for the common
+/// `<= 16` range case, falling back to `Vec` only for larger batches.
+#[allow(clippy::large_enum_variant)] // short-lived stack buffer; boxing defeats the fast path
+enum CopyRanges {
+    Stack([(u64, u32); 16], usize),
+    Heap(Vec<(u64, u32)>),
+}
+
+impl CopyRanges {
+    fn from_fn(len: usize, mut at: impl FnMut(usize) -> (u64, u32)) -> Self {
+        if len <= 16 {
+            let mut buf = [(0u64, 0u32); 16];
+            for (i, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = at(i);
+            }
+            Self::Stack(buf, len)
+        } else {
+            Self::Heap((0..len).map(at).collect())
+        }
+    }
+}
+
+impl std::ops::Deref for CopyRanges {
+    type Target = [(u64, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
 /// Device method: ranges of descriptors (start and count each) gathered
 /// from the sources and scattered to the destinations, in order.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -2926,8 +2965,18 @@ pub(crate) extern "system" fn copy(
     };
     // The ranges as they are now: the title's arrays may lie in the slots this copy writes
     // (`general_path_snapshots_metadata_before_overwriting_it`).
-    let dst: Vec<(u64, u32)> = (0..dst_ranges as usize).map(|i| range_at(dst_starts, dst_sizes, i)).collect();
-    let src: Vec<(u64, u32)> = (0..src_ranges as usize).map(|i| range_at(src_starts, src_sizes, i)).collect();
+    // B.15 (`VICTORY_COPY_RANGES_STACK=1`, upstream PR #4444): up to 16 ranges on the stack.
+    let (dst, src) = if copy_ranges_stack() {
+        (
+            CopyRanges::from_fn(dst_ranges as usize, |i| range_at(dst_starts, dst_sizes, i)),
+            CopyRanges::from_fn(src_ranges as usize, |i| range_at(src_starts, src_sizes, i)),
+        )
+    } else {
+        (
+            CopyRanges::Heap((0..dst_ranges as usize).map(|i| range_at(dst_starts, dst_sizes, i)).collect()),
+            CopyRanges::Heap((0..src_ranges as usize).map(|i| range_at(src_starts, src_sizes, i)).collect()),
+        )
+    };
     let mut di = 0usize;
     let (mut to, mut room) = dst[0];
     di += 1;
@@ -3286,6 +3335,19 @@ mod tests {
                 11, 12, 13, 14, 21, 22, 23, 24, 11, 12, 13, 14, 21, 22, 23, 24
             ]
         );
+    }
+
+    #[test]
+    fn copy_ranges_uses_stack_up_to_16_and_heap_beyond() {
+        let small = CopyRanges::from_fn(16, |i| (i as u64 + 1, i as u32));
+        assert!(matches!(small, CopyRanges::Stack(_, 16)));
+        assert_eq!(small.len(), 16);
+        assert_eq!(small[15], (16, 15));
+
+        let large = CopyRanges::from_fn(17, |i| (i as u64 + 10, i as u32 + 1));
+        assert!(matches!(large, CopyRanges::Heap(_)));
+        assert_eq!(large.len(), 17);
+        assert_eq!(large[16], (26, 17));
     }
 
     /// What newer titles pass; tests use it throughout, so that reading the

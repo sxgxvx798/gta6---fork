@@ -1437,7 +1437,20 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    let copies = if send_copied_range() {
+    let began = std::time::Instant::now();
+    send_copied_inner(dst, len);
+    SEND_COPIED_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// B.15 (telemetry CSV, `b_cp_send_copied_ms`): nanoseconds in [`send_copied`] since the start.
+pub(crate) static SEND_COPIED_NS: AtomicU64 = AtomicU64::new(0);
+
+fn send_copied_inner(dst: usize, len: usize) {
+    // B.15 (`VICTORY_COPIES_FILLS_FAST=1`, upstream PR #4757 dba80cb): the range look as with
+    // `VICTORY_SEND_COPIED_RANGE` (this fork's CARDED holds the ranges since B.13), and a copy with
+    // nothing pending is sent without its pending list's lock.
+    let fast = copies_fills_fast_on();
+    let copies = if fast || send_copied_range() {
         let dst_end = dst.saturating_add(len);
         let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
         carded.iter().filter(|&&(start, end, _)| overlaps(dst, dst_end, start, end)).filter_map(|(_, _, w)| w.upgrade()).collect()
@@ -1450,12 +1463,23 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
+        if fast && !shadow.has_pending.load(Ordering::Acquire) {
+            shadow.copy(from, to);
+            continue;
+        }
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
     }
+}
+
+/// `VICTORY_COPIES_FILLS_FAST=1` (upstream PR #4757, dba80cb; off by default): [`send_copied`]
+/// looks up the copies by range and skips the pending lock of a copy with nothing pending.
+fn copies_fills_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COPIES_FILLS_FAST"))
 }
 
 /// For the memory line: the windows outside buffers by where shaders read
@@ -2315,6 +2339,12 @@ struct SnapshotPool {
     critical: bool,
 }
 
+/// B.15 (telemetry CSV, `b_snapshot_pool_mb`): bytes the idle snapshot buffers kept for reuse
+/// reserve ([`POOL`]; `VICTORY_LOWSPEC_SNAPSHOT_MB` caps it). Locks the pool once.
+pub(crate) fn snapshot_pool_bytes() -> u64 {
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).idle.iter().map(|v| v.bytes.capacity() as u64).sum()
+}
+
 /// Keep a small warm set even after it ages out. Recently returned buffers
 /// get three seconds to be reused between the roughly once-a-second sweeps.
 const SNAPSHOT_WARM_BYTES: usize = 64 << 20;
@@ -2835,7 +2865,15 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| {
+        let kept = std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8);
+        // `VICTORY_SUBMIT_PARALLEL=<n>`: the refreshes on n threads at least,
+        // the submitting one among them.
+        match crate::land::submit_parallel() {
+            0 => kept,
+            n => kept.max((n - 1).clamp(2, 15)),
+        }
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -7287,6 +7325,53 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        same
+    }
+
+    /// Zero-lock [`Shadow::nothing_new_with`] variant for
+    /// `VICTORY_FLUSH_FAST_NOOP_V2=1` using pre-snapshotted `ahead` and `owned_snap`.
+    pub(crate) fn nothing_new_with_owned(
+        &self,
+        ahead: &[(usize, usize)],
+        owned_snap: &[(usize, usize)],
+        address: usize,
+        len: usize,
+    ) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
+            return false;
+        }
+        let (slots, memo) = self.ranged_lockfree_parts(from, to);
+        let same = crate::watch::nothing_new_with_owned(
+            ahead,
+            owned_snap,
+            from,
+            to,
+            start / PAGE,
+            &self.copied,
+            slots.max(memo),
+        );
+        #[cfg(feature = "diagnostics")]
+        if same {
+            use crate::copystat::{C, add};
+            self.memo_answered(from, to, slots, memo, |slots| {
+                crate::watch::nothing_new_with_owned(ahead, owned_snap, from, to, start / PAGE, &self.copied, slots)
+            });
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
         }

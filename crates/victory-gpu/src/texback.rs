@@ -308,12 +308,12 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -324,7 +324,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -598,10 +598,11 @@ static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    let _timed = LandTimed(std::time::Instant::now());
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -672,6 +673,89 @@ pub(crate) fn land(back: &Back) {
             tracing::info!(copied, bytes = size, old_bytes_saved, "texture readback landed");
         } else {
             tracing::info!(copied, bytes = size, "texture readback landed");
+        }
+    }
+}
+
+/// B.15 (telemetry CSV): nanoseconds in [`land`] and landings, since the start, on whichever
+/// thread landed them (`b_rb_texback_ms`, `b_rb_texback_n`).
+pub(crate) static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Adds its time to [`LANDED`] when it goes.
+struct LandTimed(std::time::Instant);
+
+impl Drop for LandTimed {
+    fn drop(&mut self) {
+        LANDED[0].fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LANDED[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `VICTORY_TEXBACK_BATCH=1` (RTX 5060 low-memory fork, B.15, after upstream PR #4682; off: each
+/// list's texture read-backs landed one by one, in order, as before).
+pub(crate) fn batch_on() -> bool {
+    crate::asked_for!("VICTORY_TEXBACK_BATCH")
+}
+
+/// Returns the indices (in original order) of readbacks to execute after
+/// dropping earlier entries whose exact `(at, end)` range is completely
+/// overwritten by a later valid full-overwrite entry in the same batch.
+fn keep_latest_full_overwrites(items: &[(usize, usize, bool)]) -> Vec<usize> {
+    let mut covered = std::collections::HashSet::with_capacity(items.len());
+    let mut keep = Vec::with_capacity(items.len());
+    for (idx, &(at, end, full_valid)) in items.iter().enumerate().rev() {
+        if covered.contains(&(at, end)) {
+            continue;
+        }
+        keep.push(idx);
+        if full_valid {
+            covered.insert((at, end));
+        }
+    }
+    keep.reverse();
+    keep
+}
+
+/// Whether all `(at, end)` byte ranges are mutually disjoint.
+fn ranges_disjoint(ranges: &[(usize, usize)]) -> bool {
+    if ranges.len() < 2 {
+        return true;
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
+/// Lands a batch of texture readbacks from one completed flight/list:
+/// deduplicates earlier entries superseded by a later full overwrite of the
+/// exact same range, and tiles mutually disjoint targets in parallel on the
+/// landing thread pool.
+///
+/// B.15: only with `VICTORY_TEXBACK_BATCH=1` ([`batch_on`]).
+pub(crate) fn land_batch(backs: &[Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(&backs[0]);
+        return;
+    }
+    let meta: Vec<(usize, usize, bool)> = backs
+        .iter()
+        .map(|b| {
+            let (at, end) = b.range();
+            let full_valid = b.ticket.valid.load(Ordering::Acquire)
+                && full_overwrite(&b.layout, b.footprints.subresources.len(), end - at);
+            (at, end, full_valid)
+        })
+        .collect();
+    let keep = keep_latest_full_overwrites(&meta);
+    let kept_ranges: Vec<(usize, usize)> = keep.iter().map(|&i| (meta[i].0, meta[i].1)).collect();
+    if keep.len() >= 2 && ranges_disjoint(&kept_ranges) {
+        crate::land::each(keep.len(), &|i| land(&backs[keep[i]]));
+    } else {
+        for idx in keep {
+            land(&backs[idx]);
         }
     }
 }
@@ -1173,5 +1257,32 @@ mod tests {
             med_us(&unpooled_cpu) / med_us(&pooled_cpu),
         );
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn keep_latest_full_overwrites_drops_superseded_duplicates() {
+        // Entry 0 is superseded by entry 2 (same exact range, full valid overwrite).
+        // Entry 1 targets a distinct range and is preserved in order.
+        let items = [
+            (0x1000, 0x5000, true),
+            (0x6000, 0x9000, true),
+            (0x1000, 0x5000, true),
+        ];
+        assert_eq!(super::keep_latest_full_overwrites(&items), vec![1, 2]);
+
+        // A later partial/invalid overwrite (false) must NOT drop an earlier write.
+        let partial = [
+            (0x1000, 0x5000, true),
+            (0x1000, 0x5000, false),
+        ];
+        assert_eq!(super::keep_latest_full_overwrites(&partial), vec![0, 1]);
+    }
+
+    #[test]
+    fn ranges_disjoint_detects_overlaps() {
+        assert!(super::ranges_disjoint(&[(0x5000, 0x9000), (0x1000, 0x5000)]));
+        assert!(!super::ranges_disjoint(&[(0x1000, 0x5001), (0x5000, 0x9000)]));
+        assert!(super::ranges_disjoint(&[(0x1000, 0x5000)]));
+        assert!(super::ranges_disjoint(&[]));
     }
 }

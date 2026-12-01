@@ -108,11 +108,15 @@ b_windows_slot_mb,b_windows_held_mb,b_windows_touched_mb,b_async_landed,b_inplac
 b_texpass_ms,b_texpass_n,b_texpass_max_ms,b_card_pauses,b_card_back_any,b_checked_kept,b_small_made,b_small_refused_full,\
 b_texpass_aside_ms,b_texpass_wait_ms,b_texpass_left,b_texpass_stop_time,b_texpass_stop_bytes,\
 b_sw_show_later,b_sw_unmake,b_sw_first_upload,b_sw_dynamic,b_sw_new_later,b_sw_waits,b_sw_not_made,b_sw_null,b_sw_cleared,\
-b_card_guarded,b_small_kept,b_title_own_mb,b_host_private_mb\n";
+b_card_guarded,b_small_kept,b_title_own_mb,b_host_private_mb,\
+b_sub_ask_ms,b_sub_under_ms,b_sub_steps_ms,b_sub_refresh_ms,b_sub_refresh_one_ms,b_sub_copyfill_ms,b_sub_snap_ms,\
+b_sub_cardcopy_ms,b_sub_send_ms,b_sub_lock_wait_ms,b_sub_flight_wait_ms,b_sub_heaps_ms,b_cp_send_copied_ms,\
+b_rb_texback_ms,b_rb_texback_n,b_rust_live_mb,b_rust_big_mb,b_snapshot_pool_mb,b_title_sections_mb,\
+b_heap_compact_ms,b_heap_compact_mb,b_sw_null_default,b_sw_default_given,b_from_base_other\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 179;
+const COLUMNS: usize = 203;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -324,12 +328,41 @@ pub(crate) fn record(w: FrameWindow) {
     let sw_cleared = crate::descriptor::host::NEUTRAL_CLEARED.load(Ordering::Relaxed);
     let card_guarded = crate::resource::CAPPED[crate::resource::C_GUARDED].load(Ordering::Relaxed);
     let small_kept = crate::resource::SMALL_KEPT.load(Ordering::Relaxed);
-    let [title_own, host_private] = crate::procmem::title_host_split(
-        mem.proc_private_mb * MIB,
-        crate::TITLE_MEMORY[0].load(Ordering::Relaxed),
-        crate::TITLE_MEMORY[1].load(Ordering::Relaxed),
-    )
-    .map(|b| b / MIB);
+    let [title_own, host_private] =
+        crate::procmem::title_host_split(mem.proc_private_mb * MIB, crate::TITLE_MEMORY[1].load(Ordering::Relaxed))
+            .map(|b| b / MIB);
+    // B.15: the submitting thread's preparing by part, ms a frame (`host::SPLIT`, as the frame-rate
+    // line's "preparing per frame" splits it; read before that line takes it): the write watch's
+    // asking, the title's bytes under flights' writes, the lists' steps, the refreshes among them,
+    // those one copy at a time before shader writes, the copies and fills, the snapshots, the
+    // copies into card memory, the sending; ahead of these the wait for the submission lock and
+    // for flights, the heaps' records (ahead and at the end). Then, on any thread, ms a frame:
+    // CPU buffer copies sent up to their card copies (`shadow::send_copied`), texture read-backs
+    // landed (`texback::land`) and how many. The layer's Rust blocks alive (`VICTORY_HEAP_COUNT=1`)
+    // and of those the ones of 1 MiB or more; idle snapshot buffers kept; the title's physical
+    // pages (sections: not private bytes). Heap compactions (`VICTORY_HEAP_COMPACT_S`): ms they
+    // took this second and MB they gave back since the start. Slots of textures viewed without a
+    // description that met the stand-in path, and those given a stand-in for it
+    // (`VICTORY_NEUTRAL_DEFAULT_VIEW`); non-2D views of copies begun at a later level.
+    let split = crate::host::split_now().map(|ns| ns as f64 / 1e6 / frames);
+    let since = |at: &AtomicU64, now: u64| now.saturating_sub(at.swap(now, Ordering::Relaxed));
+    static SENT_BEFORE: AtomicU64 = AtomicU64::new(0);
+    static LANDED_BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static COMPACT_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let send_copied_ms =
+        since(&SENT_BEFORE, crate::shadow::SEND_COPIED_NS.load(Ordering::Relaxed)) as f64 / 1e6 / frames;
+    let landed = crate::texback::LANDED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let texback_ms = since(&LANDED_BEFORE[0], landed[0]) as f64 / 1e6 / frames;
+    let texback_n = since(&LANDED_BEFORE[1], landed[1]) as f64 / frames;
+    let [rust_live, rust_big] = crate::rust_heap_live().map(|b| b / MIB);
+    let snapshot_pool = crate::shadow::snapshot_pool_bytes() / MIB;
+    let title_sections = crate::TITLE_MEMORY[0].load(Ordering::Relaxed) / MIB;
+    let compacted = crate::procmem::COMPACTED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let heap_compact_ms = since(&COMPACT_BEFORE, compacted[1]) as f64 / 1e3;
+    let heap_compact_mb = compacted[2] / MIB;
+    let [null_default, default_given] =
+        crate::descriptor::host::NEUTRAL_DEFAULT.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let from_base_other = crate::descriptor::host::FROM_BASE_OTHER.load(Ordering::Relaxed);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -388,7 +421,9 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {:.2},{},{:.2},{},{},{},{},{},\
-         {:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
+         {:.2},{:.1},{},{},{},{},{:.1},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -553,6 +588,30 @@ pub(crate) fn record(w: FrameWindow) {
         small_kept,
         title_own,
         host_private,
+        split[0],
+        split[1],
+        split[2],
+        split[6],
+        split[9],
+        split[7],
+        split[3],
+        split[4],
+        split[5],
+        split[11],
+        split[13],
+        split[14] + split[15],
+        send_copied_ms,
+        texback_ms,
+        texback_n,
+        rust_live,
+        rust_big,
+        snapshot_pool,
+        title_sections,
+        heap_compact_ms,
+        heap_compact_mb,
+        null_default,
+        default_given,
+        from_base_other,
     );
     let _ = state.writer.flush();
 }
@@ -597,5 +656,11 @@ mod tests {
         assert_eq!(names[173], "b_sw_null");
         assert_eq!(names[175], "b_card_guarded");
         assert_eq!(names[178], "b_host_private_mb");
+        assert_eq!(names[179], "b_sub_ask_ms");
+        assert_eq!(names[184], "b_sub_copyfill_ms");
+        assert_eq!(names[191], "b_cp_send_copied_ms");
+        assert_eq!(names[194], "b_rust_live_mb");
+        assert_eq!(names[198], "b_heap_compact_ms");
+        assert_eq!(names[202], "b_from_base_other");
     }
 }

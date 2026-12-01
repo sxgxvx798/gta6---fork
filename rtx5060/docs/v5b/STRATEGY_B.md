@@ -116,6 +116,8 @@ B.13: вскрытие B.11 (run 064419): перелив VRAM от `ROOM_HEADROO
 
 B.14: разбор прогонов B.12 071406, B.13 074818 и BAR=192 081319; RAM-рентген без тормозов (`PROCESS_HEAPS` только в `V5B_B12=4`, обход `VirtualQuery` за `VICTORY_PROCMEM_WALK=1`, деление тайтл/слой по счётчикам); страж паузы card rule у бюджета (`VICTORY_SWEEP_PAUSE_GUARD_MB`); заглушки по месту выдачи (`b_sw_*`), `VICTORY_NEUTRAL_CLEAR` и `VICTORY_SWEEP_KEEP_SMALL_KB` против квадратных партиклов; порт ViceLite `TEXTURE_PASS_ASIDE` (`VICTORY_TEXTURE_PASS_ASIDE`); 179 колонок; профиль `PLAY_B_EXPERIMENTAL_B14.cmd`: [B14_PASS_ASIDE_VRAM_GUARD_AND_STANDINS.md](B14_PASS_ASIDE_VRAM_GUARD_AND_STANDINS.md).
 
+B.15: свежие PR апстрима (#4726–#4789) и кандидаты B.12; порты за opt-in #4653 `HEAP_ASK_LINES`, #4394 `DECLARED_INDEX`, #4444 `COPY_RANGES_STACK`, #4682 `TEXBACK_BATCH`, #4774 `FLUSH_FAST_NOOP`, #4757 `COPIES_FILLS_FAST`/`WATCH_FAST_JOURNAL`, #4576 `SUBMIT_PARALLEL`; разложение copy_ms (`b_sub_*`); страницы тайтла — секции, не private (поправка деления B.14); счётчик Rust-кучи `VICTORY_HEAP_COUNT`, `VICTORY_HEAP_COMPACT_S`; чёрное от view без описания (`VICTORY_NEUTRAL_DEFAULT_VIEW`), `VICTORY_FROM_BASE_ALL`; 203 колонки; профиль `PLAY_B_EXPERIMENTAL_B15.cmd`: [B15_COPY_MS_AND_LAYER_RAM_ATTACK.md](B15_COPY_MS_AND_LAYER_RAM_ATTACK.md).
+
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
   `x86_64-pc-windows-msvc`. Предупреждения clippy есть только в строках базы, не в наших.

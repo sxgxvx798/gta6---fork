@@ -62,6 +62,19 @@ pub(crate) fn heap_is_system() -> bool {
         false
     }
 }
+/// B.15 (telemetry CSV): the layer's own Rust blocks alive, bytes, and of them those of 1 MiB
+/// or more (`VICTORY_HEAP_COUNT=1`; zeros without it, and in diagnostics builds).
+#[cfg(windows)]
+pub(crate) fn rust_heap_live() -> [u64; 2] {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        heap::live()
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        [0; 2]
+    }
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
