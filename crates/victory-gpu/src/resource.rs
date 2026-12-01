@@ -3685,6 +3685,8 @@ pub(crate) fn let_go_idle() {
     // flush is not held to it, nor the PC's rule (title memory no longer mapped: nothing
     // draws it again).
     let idle_ms = sweep_idle_floor(idle_ms, sweep_idle_floor_ms(), flush != 0 || unmapped_only);
+    // B.19 (`VICTORY_SWEEP_PRESSURE_FLOOR_S`): and under pressure the pressure's own floor.
+    let idle_ms = if pressure { sweep_idle_floor(idle_ms, pressure_floor_ms(), unmapped_only) } else { idle_ms };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3853,6 +3855,8 @@ pub(crate) fn let_go_idle() {
         sparse_first_sort(&mut by_age);
     }
     let held_grace = held_grace_ms();
+    // B.19 (`VICTORY_SWEEP_DRAIN=1`): the blocks' fullness, once a look.
+    let drain_fills = (pressure && sweep_drain()).then(crate::pool::block_fills);
     // Without one, a bounded slice of textures at each look (`VICTORY_TEXTURE_SWEEP=whole`: all).
     let part = if most != u64::MAX {
         0
@@ -3939,8 +3943,18 @@ pub(crate) fn let_go_idle() {
                 && !unmapped_only
                 && kept_small(made.as_ref().map(|(host, _)| host.bytes), keep_small_bytes())
             {
+                // B.19: draining, by its block alone.
+                let drained = drain_fills.as_ref().map(|fills| {
+                    drain_small_goes(made.as_ref().and_then(|(host, _)| crate::pool::fill_quarter(&host.texture, fills)))
+                });
                 // B.18: under pressure a small copy unused for its time to live goes too.
-                if !pressure
+                if let Some(goes) = drained {
+                    DRAIN[usize::from(!goes)].fetch_add(1, Relaxed);
+                    if !goes {
+                        SMALL_KEPT.fetch_add(1, Relaxed);
+                    }
+                    goes
+                } else if !pressure
                     || small_stays(
                         pressure,
                         small_ttl_ms(),
@@ -4609,6 +4623,52 @@ fn small_ttl_ms() -> u64 {
 fn sparse_first() -> bool {
     crate::asked_for!("VICTORY_SWEEP_PRESSURE_SPARSE")
 }
+
+/// Whether the idle sweep is under pressure now ([`sweep_pressure`]; false without
+/// `VICTORY_SWEEP_PRESSURE=1`), for the pool's growth cap (B.19, `VICTORY_POOL_MAX_BLOCKS_MB`).
+#[cfg(windows)]
+pub(crate) fn sweep_pressured() -> bool {
+    PRESSURE[P_ON].load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// `VICTORY_SWEEP_PRESSURE_FLOOR_S` (B.19; unset or 0: off; up to 120): under pressure no copy
+/// goes idle less than this, whatever the card's rule says, ms. [`pressure_idle_ms`] only caps
+/// the rule from above; over the budget the card's rule itself asked for 3 s.
+///
+/// Why (B.18 run 20261201-181956): 6,562 copies came back within 10 s of going (7.9/s), 38.1 a
+/// second came back in all; white Jason.
+#[cfg(windows)]
+fn pressure_floor_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_PRESSURE_FLOOR_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |s| s.min(120)) * 1000
+    })
+}
+
+/// `VICTORY_SWEEP_DRAIN=1` (B.19, with [`sweep_pressure_on`]; off unless set): under pressure a
+/// small copy (`VICTORY_SWEEP_KEEP_SMALL_KB`) goes only from a block under half full
+/// ([`drain_small_goes`]), so that the emptiest blocks empty and go back to the card; in fuller
+/// blocks it stays, whatever its time to live (`VICTORY_SWEEP_SMALL_TTL_S`).
+///
+/// Why (B.18 run 20261201-181956): 88,770 of the 90,334 copies let go under pressure (98.3 %)
+/// were small ones past their time to live, 78 KB each, from blocks all over the pool: 1,102 MB
+/// free in the blocks, no block emptied, the pool still grew.
+#[cfg(windows)]
+fn sweep_drain() -> bool {
+    crate::asked_for!("VICTORY_SWEEP_DRAIN")
+}
+
+/// [`sweep_drain`]: whether a small copy goes, by the quarter of its block's fullness (`None`: not
+/// in a pool's block, stays).
+#[cfg(any(windows, test))]
+fn drain_small_goes(quarter: Option<u8>) -> bool {
+    quarter.is_some_and(|q| q <= 1)
+}
+
+/// B.19, since the start ([`sweep_drain`]): small copies let go from blocks under half full, and
+/// those kept as their blocks were fuller.
+#[cfg(windows)]
+pub(crate) static DRAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The card's and the pool's numbers [`sweep_pressure_next`] weighs, bytes.
 #[cfg(any(windows, test))]
@@ -6707,6 +6767,15 @@ pub(crate) fn default_srv_dimension(this: This) -> Option<u32> {
         return None;
     }
     let d = resource(this).desc;
+    srv_dimension_of(d.dimension, d.depth_or_array_size, d.sample_count)
+}
+
+/// B.19: [`default_srv_dimension`] of a placed view's resource description (the title's 56
+/// bytes): `None` for buffers, multisampled textures and unknown dimensions.
+#[cfg(windows)]
+pub(crate) fn placed_srv_dimension(desc: &[u32; 14]) -> Option<u32> {
+    // SAFETY: 56 bytes in the description's layout, as `placed_bytes_from` reads them.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     srv_dimension_of(d.dimension, d.depth_or_array_size, d.sample_count)
 }
 
@@ -10541,6 +10610,22 @@ float4 lit() : SV_Target { return 1.0; }
         let mut empty: Vec<(u64, usize)> = Vec::new();
         sparse_first_order(&mut empty, &[]);
         assert!(empty.is_empty());
+    }
+
+    /// B.19 (`VICTORY_SWEEP_DRAIN`): a small copy goes only from a block under half full; the
+    /// pressure's floor raises the rule's idle time, not at the PC's rule.
+    #[test]
+    fn drain_goes_from_sparse_blocks_and_the_floor_holds() {
+        use super::{drain_small_goes, sweep_idle_floor};
+        assert!(drain_small_goes(Some(0)));
+        assert!(drain_small_goes(Some(1)));
+        assert!(!drain_small_goes(Some(2)));
+        assert!(!drain_small_goes(Some(3)));
+        assert!(!drain_small_goes(None), "not in a block: stays");
+        assert_eq!(sweep_idle_floor(3_000, 20_000, false), 20_000);
+        assert_eq!(sweep_idle_floor(30_000, 20_000, false), 30_000);
+        assert_eq!(sweep_idle_floor(3_000, 20_000, true), 3_000);
+        assert_eq!(sweep_idle_floor(3_000, 0, false), 3_000);
     }
 
     #[test]

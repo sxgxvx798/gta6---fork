@@ -6798,6 +6798,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // B.19 (`VICTORY_WINDOW_GROW_MARK_WRITES`): the written cells, whatever the copy.
+        mark_written_cells(address, len);
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
@@ -6871,6 +6873,8 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        // B.19 (`VICTORY_WINDOW_GROW_MARK_WRITES`): the written cells, whatever the copy.
+        mark_written_cells(address, len);
         if self.place.is_some() {
             list.note_batch_write(address, len);
             return;
@@ -10208,6 +10212,49 @@ pub(crate) fn grow_readonly() -> bool {
 /// counted with the switch off too), and the bytes the whole cells added.
 pub(crate) static GROW_RO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// `VICTORY_WINDOW_GROW_MARK_WRITES=1` (RTX 5060 low-memory fork, B.19; off: as in B.16-B.18),
+/// with [`grow_readonly`]: every write shaders are declared to make ([`Shadow::shader_writes`],
+/// [`Shadow::gpu_writes`]) marks the 4 MiB cells it covers written ([`written_cells`]) at once,
+/// whatever copy it is declared on.
+///
+/// Why (B.18 run 20261201-181956): `b_win_ro_full`, `b_win_grown_written` and `b_win_ro_full_mb`
+/// stayed 0 for 14 minutes with 9,992 windows grown, and the colours of the road went acid at
+/// speed as in B.10/B.11. A cell was known written only through a window's own `written` flag,
+/// read when the window was found again or taken over. A write declared on a copy in place
+/// (`place`, `VICTORY_INPLACE`) returns before that flag is set in `shader_writes`, and a write
+/// declared on a buffer's own copy never sets a window's: the cells such writes cover stayed
+/// unmarked, and their windows kept growing.
+pub(crate) fn grow_mark_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| grow_readonly() && crate::asked_for!("VICTORY_WINDOW_GROW_MARK_WRITES"))
+}
+
+/// B.19: cells newly marked written by a declared write ([`grow_mark_writes`]), since the start.
+pub(crate) static GROW_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// The 4 MiB cells `address..address + len` covers, at most [`MARK_CELLS_MOST`] of them.
+pub(crate) fn cells_of(address: u64, len: u64) -> impl Iterator<Item = u64> {
+    let first = address & !(WINDOW - 1);
+    let end = address.saturating_add(len.max(1));
+    (0..MARK_CELLS_MOST).map(move |i| first + i * WINDOW).take_while(move |&c| c < end)
+}
+
+/// The most cells one declared write marks (1 GiB of title memory).
+const MARK_CELLS_MOST: u64 = 256;
+
+/// [`grow_mark_writes`]: marks the cells of a declared write.
+fn mark_written_cells(address: u64, len: u64) {
+    if !grow_mark_writes() {
+        return;
+    }
+    for cell in cells_of(address, len) {
+        if !written_cells::marked(cell) {
+            written_cells::mark(cell);
+            GROW_MARKED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The extent of a window of `cell` that grows to `grown` (start, end): the
 /// same while the cell is only read, else at least the whole cell and
 /// `reach` past it, as without [`grow`].
@@ -12560,5 +12607,22 @@ mod b16_grow_readonly_tests {
         let other = 0x7_1240_0000u64;
         written_cells::mark(other);
         assert!(written_cells::marked(other));
+    }
+}
+
+#[cfg(test)]
+mod mark_cells_tests {
+    /// B.19 (`VICTORY_WINDOW_GROW_MARK_WRITES`): a write marks every 4 MiB cell it touches, at
+    /// most 256.
+    #[test]
+    fn a_write_covers_its_cells() {
+        use super::cells_of;
+        const MB: u64 = 1 << 20;
+        assert_eq!(cells_of(0x1000_0000 + MB, 64).collect::<Vec<_>>(), vec![0x1000_0000]);
+        assert_eq!(cells_of(0x1000_0000 + 3 * MB, 2 * MB).collect::<Vec<_>>(), vec![0x1000_0000, 0x1000_0000 + 4 * MB]);
+        assert_eq!(cells_of(0x1000_0000, 4 * MB).count(), 1);
+        assert_eq!(cells_of(0x1000_0000, 4 * MB + 1).count(), 2);
+        assert_eq!(cells_of(0x1000_0000, 0).count(), 1);
+        assert_eq!(cells_of(0, 8 << 30).count(), 256);
     }
 }

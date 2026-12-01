@@ -1785,6 +1785,18 @@ fn pass_time_add(to: &[AtomicU64; 3], us: u64) {
     to[2].fetch_max(us, Ordering::Relaxed);
 }
 
+/// B.19, for the telemetry CSV, nanoseconds since the last [`take_texture_pass_split`]: the
+/// passes' work before their slot loops (`VICTORY_TEXSPK_PASS_MS` does not cap it: queue, views
+/// remade, slots flipped, due slots), and the loops of passes other than the frame's (the early
+/// pass, the one before a bake; not capped either). Why `b_texpass_ms` was 30.2 ms a frame in the
+/// B.18 run with the cap at 8 ms.
+pub(crate) static TEXTURE_PASS_SPLIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`TEXTURE_PASS_SPLIT`] since the last call, zeroed, nanoseconds.
+pub(crate) fn take_texture_pass_split() -> [u64; 2] {
+    TEXTURE_PASS_SPLIT.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
 /// [`TEXTURE_PASS_TIME`] since the last call, zeroed: microseconds, passes, the longest.
 pub(crate) fn take_texture_pass_time() -> [u64; 3] {
     TEXTURE_PASS_TIME.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
@@ -4681,6 +4693,7 @@ impl State {
         };
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
+        TEXTURE_PASS_SPLIT[0].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
         let kind = match PASS_BUDGET.get() {
             None => 0,
@@ -5301,6 +5314,9 @@ impl State {
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
         if frame_pass && texspk_pass_ms().is_some() && !(sorting && aside_span) {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
+        }
+        if !frame_pass {
+            TEXTURE_PASS_SPLIT[1].fetch_add(took, Ordering::Relaxed);
         }
         served
     }

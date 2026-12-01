@@ -52,6 +52,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    // B.19 (`VICTORY_POOL_MAX_BLOCKS_MB`): under the sweep's pressure one empty block at most.
+    let texture_limit = capped_spares(texture_limit, max_blocks_bytes() != 0 && crate::resource::sweep_pressured());
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -128,6 +130,59 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
+}
+
+/// B.19, since the start: empty texture blocks given back to the card ([`Pool::reclaim`] of a
+/// texture pool, whatever let them go) and their bytes, and blocks not made because the pool was
+/// at its cap under the sweep's pressure ([`grow_refused`]; the texture was made on its own,
+/// committed, at its own size).
+static TEXTURE_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static GROW_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// For the telemetry CSV (B.19): [`TEXTURE_FREED`] (blocks, MiB) and [`GROW_REFUSED`].
+pub(crate) fn b19_counts() -> [u64; 3] {
+    [
+        TEXTURE_FREED[0].load(Ordering::Relaxed),
+        TEXTURE_FREED[1].load(Ordering::Relaxed) >> 20,
+        GROW_REFUSED.load(Ordering::Relaxed),
+    ]
+}
+
+/// `VICTORY_POOL_MAX_BLOCKS_MB` (B.19; unset or 0: off; else 512 to 16384): the most the texture
+/// pools' blocks may hold while the idle sweep is under pressure
+/// (`crate::resource::sweep_pressured`, `VICTORY_SWEEP_PRESSURE=1`). At it a texture with no room
+/// in a block is made on its own (committed, its own size) instead of a new 64 MiB block.
+///
+/// Why (B.18 run 20261201-181956, 13.9 min): the blocks grew in 64 MiB steps to 3,968 MB while
+/// 1,102 MB of them lay free in ranges of 50-58 MB at the widest; a 16-32 MiB piece found no range
+/// and made a block, the card at 7,865 of 6,971 MB.
+fn max_blocks_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let mb = std::env::var("VICTORY_POOL_MAX_BLOCKS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let mb = if mb == 0 { 0 } else { mb.clamp(512, 16384) };
+        if mb > 0 {
+            tracing::info!(mb, "the texture pool makes no block past this under the sweep's pressure (VICTORY_POOL_MAX_BLOCKS_MB)");
+        }
+        mb << 20
+    })
+}
+
+/// Whether a new block is refused: a cap set (`cap`, bytes; 0: none), the sweep under pressure,
+/// and one more block would pass the cap.
+pub(crate) fn grow_refused(blocks_bytes: u64, cap: u64, pressured: bool) -> bool {
+    cap != 0 && pressured && blocks_bytes.saturating_add(BLOCK) > cap
+}
+
+/// The empty texture blocks kept: at most one while the cap stands ([`max_blocks_bytes`] under
+/// pressure), so that emptied blocks go back to the card.
+pub(crate) fn capped_spares(limit: usize, capped: bool) -> usize {
+    if capped { limit.min(1) } else { limit }
+}
+
+/// Bytes of the texture pools' blocks now.
+fn texture_block_bytes() -> u64 {
+    (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * BLOCK
 }
 
 /// [`SPARE_KEPT`], or `VICTORY_SPARE_BLOCKS` (from [`SPARE`] to it): the
@@ -551,6 +606,10 @@ impl<B: Clone> Pool<B> {
                         self.free_bytes -= empty.size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
+                        if std::ptr::eq(self.budget, &SPARES) {
+                            TEXTURE_FREED[0].fetch_add(1, Ordering::Relaxed);
+                            TEXTURE_FREED[1].fetch_add(empty.size, Ordering::Relaxed);
+                        }
                         *block = None;
                     }
                 }
@@ -1353,7 +1412,13 @@ pub(crate) unsafe fn texture(
     };
     let (pool, _) = pool_for(info.Alignment.max(1), small_apart());
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let (piece, heap, again) = take_from_with_growth(pool, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+        // B.19 (`VICTORY_POOL_MAX_BLOCKS_MB`): no block past the cap under pressure.
+        let cap = max_blocks_bytes();
+        if cap != 0 && grow_refused(texture_block_bytes(), cap, crate::resource::sweep_pressured()) {
+            GROW_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return BlockGrowth::Deferred;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1370,9 +1435,9 @@ pub(crate) unsafe fn texture(
             && let Err(e) = crate::host::resident_soon(device, h, true)
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+            return BlockGrowth::Attempted(None);
         }
-        heap
+        BlockGrowth::Attempted(heap.map(|heap| (heap, BLOCK)))
     })?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -1566,6 +1631,19 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B.19: the pool's growth cap and the spares kept under it.
+    #[test]
+    fn growth_cap_under_pressure_and_spares() {
+        let cap = 2688 << 20;
+        assert!(!grow_refused(2624 << 20, cap, true), "one more block reaches the cap");
+        assert!(grow_refused(2688 << 20, cap, true));
+        assert!(!grow_refused(4096 << 20, cap, false), "no pressure, no cap");
+        assert!(!grow_refused(4096 << 20, 0, true), "no cap set");
+        assert_eq!(capped_spares(4, true), 1);
+        assert_eq!(capped_spares(4, false), 4);
+        assert_eq!(capped_spares(0, true), 0);
+    }
 
     /// B.18: a block's fullness in quarters, as `Pool::fullness` counts it.
     #[test]

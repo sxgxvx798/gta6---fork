@@ -123,11 +123,14 @@ b_slots_beside,b_slots_inline,b_blind_once_skipped,b_flush_inline,b_copy_mips_fi
 b_pressure_on,b_pressure_looks,b_pressure_enters,b_pressure_unpaused,b_pressure_let_go,b_pressure_let_go_mb,\
 b_small_ttl_gone,b_pressure_sparse,b_texpass_left_stop_first,b_texpass_left_quick,\
 b_swn_show_later,b_swn_unmake,b_swn_first_upload,b_swn_dynamic,b_swn_new_later,b_swn_waits,b_swn_not_made,\
-b_null_buffer,b_null_texture,b_null_other,b_clear_more,b_clear_masks\n";
+b_null_buffer,b_null_texture,b_null_other,b_clear_more,b_clear_masks,\
+b_win_cells_marked,b_null_tex_ms,b_null_tex_nodim,b_null_tex_otherdim,b_null_tex_nostandin,b_null_uav,b_null_tex_fixed,\
+b_pool_blocks_freed,b_pool_blocks_freed_mb,b_pool_grow_refused,b_drain_small_gone,b_drain_small_kept,\
+b_texpass_prep_ms,b_texpass_other_ms\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 265;
+const COLUMNS: usize = 279;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -443,6 +446,21 @@ pub(crate) fn record(w: FrameWindow) {
     let masks = crate::descriptor::host::NEUTRAL_MASKS.each_ref().map(|n| n.load(Ordering::Relaxed));
     let swn: [u64; crate::descriptor::host::why::N] =
         std::array::from_fn(|i| sw[crate::descriptor::host::why::NULL + i]);
+    // B.19, since the start: 4 MiB cells of windows marked written by a declared write
+    // (`VICTORY_WINDOW_GROW_MARK_WRITES`); null texture views by reason (multisample, no
+    // dimension, another dimension, no stand-in made, unordered access) and placed views given
+    // their resource's own dimension (`VICTORY_NEUTRAL_PLACED_DIM`); empty texture blocks given back
+    // to the card and their MB, blocks refused at the cap (`VICTORY_POOL_MAX_BLOCKS_MB`); small
+    // copies drained from sparse blocks and kept in full ones (`VICTORY_SWEEP_DRAIN`). This second,
+    // ms a frame: the texture passes' work before their loops, and the loops of passes other than
+    // the frame's (neither capped by `VICTORY_TEXSPK_PASS_MS`).
+    let cells_marked = crate::shadow::GROW_MARKED.load(Ordering::Relaxed);
+    let null_why = crate::descriptor::host::NULL_TEXTURE_WHY.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [blocks_freed, blocks_freed_mb, grow_refused] = crate::pool::b19_counts();
+    let drain = crate::resource::DRAIN.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [prep_ns, other_ns] = crate::draw::take_texture_pass_split();
+    let texpass_prep_ms = prep_ns as f64 / 1e6 / frames;
+    let texpass_other_ms = other_ns as f64 / 1e6 / frames;
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -507,7 +525,8 @@ pub(crate) fn record(w: FrameWindow) {
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.2},\
          {},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -758,6 +777,20 @@ pub(crate) fn record(w: FrameWindow) {
         null_kind[2],
         masks[0],
         masks[1],
+        cells_marked,
+        null_why[crate::descriptor::host::NT_MS],
+        null_why[crate::descriptor::host::NT_NO_DIM],
+        null_why[crate::descriptor::host::NT_OTHER_DIM],
+        null_why[crate::descriptor::host::NT_NO_STANDIN],
+        null_why[crate::descriptor::host::NT_UAV],
+        null_why[crate::descriptor::host::NT_FIXED],
+        blocks_freed,
+        blocks_freed_mb,
+        grow_refused,
+        drain[0],
+        drain[1],
+        texpass_prep_ms,
+        texpass_other_ms,
     );
     let _ = state.writer.flush();
 }
@@ -825,5 +858,13 @@ mod tests {
         assert_eq!(names[256], "b_swn_dynamic");
         assert_eq!(names[260], "b_null_buffer");
         assert_eq!(names[264], "b_clear_masks");
+        assert_eq!(names[265], "b_win_cells_marked");
+        assert_eq!(names[266], "b_null_tex_ms");
+        assert_eq!(names[271], "b_null_tex_fixed");
+        assert_eq!(names[272], "b_pool_blocks_freed");
+        assert_eq!(names[274], "b_pool_grow_refused");
+        assert_eq!(names[276], "b_drain_small_kept");
+        assert_eq!(names[277], "b_texpass_prep_ms");
+        assert_eq!(names[278], "b_texpass_other_ms");
     }
 }

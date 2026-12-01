@@ -602,6 +602,62 @@ if defined V5B_PRESSURE_POOL_MB set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP
 if defined V5B_PRESSURE_IDLE_S set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_IDLE_S=%V5B_PRESSURE_IDLE_S%"
 if defined V5B_PRESSURE_STEP_MB set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_STEP_MB=%V5B_PRESSURE_STEP_MB%"
 if defined V5B_SMALL_TTL_S set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_SMALL_TTL_S=%V5B_SMALL_TTL_S%"
+rem B.19 (EXPERIMENTAL, empty unless V5B_B19 is set before a launcher: STABLE,
+rem B.11-B.18 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B19_CLEAN_VISUALS_AND_POOL_CONTROL.md.
+rem   V5B_B19=all  the clean set. PLAY_B_EXPERIMENTAL_B19.cmd runs it with
+rem              V5B_B18=none and V5B_B17=none (all B.17/B.18 switches that
+rem              stay are named here):
+rem     off:     WINDOW_GROW=0 + WINDOW_GROW_READONLY=0 (B.18 run: 9,992
+rem              windows grown, 131,741 heaps remade, read-only fix never
+rem              fired: acid road colours), NEUTRAL_CLEAR=0 and
+rem              NEUTRAL_CLEAR_MASKS=0 (4.3 M + 1.4 M alpha-0 stand-ins on
+rem              BC1: black flicker), POOL_BEST_FIT=0, TEXTURE_PASS_ASIDE=0,
+rem              LEVELS_SMALL_TILES=0.
+rem     kept:    TAKE_BLOCKS=1, FLUSH_INLINE_KB=64, COPY_MIPS_FIX=1,
+rem              SWEEP_PRESSURE=1 + SWEEP_PRESSURE_SPARSE=1.
+rem     new:     SWEEP_DRAIN=1 (under pressure a small copy goes only from a
+rem              pool block under half full; in fuller ones it stays: no TTL
+rem              churn), POOL_MAX_BLOCKS_MB=2688 (under pressure no new 64 MB
+rem              block past 2,688 MB: the texture is made on its own instead;
+rem              one empty block kept at most), SWEEP_PRESSURE_IDLE_S=20 +
+rem              SWEEP_PRESSURE_FLOOR_S=20 (under pressure nothing goes idle
+rem              under 20 s), SWEEP_HELD_GRACE_S=20, WINDOWS_BAR_MB=512 (soft
+rem              ReBAR windows limit), NEUTRAL_PLACED_DIM=1 (a placed view with
+rem              no dimension gets its resource's: fewer null textures).
+rem   V5B_B19=1  off + new only (on whatever V5B_B17/V5B_B18 say).
+rem   V5B_B19=2  the pool control alone (DRAIN, MAX_BLOCKS, floors).
+rem   V5B_B19=none  nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B19_AB (last on
+rem the command line, so these win):
+rem   V5B_WINDOW_GROW=1     windows grow again, with READONLY and B.19's
+rem                         MARK_WRITES (declared writes mark their cells).
+rem   V5B_TEXSPK_PASS_MS=12 the frame's texture pass loop gets 12 ms (8).
+rem   V5B_POOL_MAX_MB=2560  another pool cap (0: none).
+rem   V5B_CLEAR=1           NEUTRAL_CLEAR back (alpha-0 stand-ins).
+rem   V5B_DRAIN=0           small copies by their time to live again.
+rem   V5B_PLACED_DIM=0      placed views without dimension stay null.
+rem   V5B_PRESSURE_FLOOR_S=15  another floor under pressure.
+rem   V5B_HELD_GRACE_S=10   B.11's grace again.
+rem   V5B_WINDOWS_BAR_MB=640  another soft ReBAR windows limit (wins over 512).
+set "V5B_B19_OFF=--set VICTORY_WINDOW_GROW=0 --set VICTORY_WINDOW_GROW_READONLY=0 --set VICTORY_NEUTRAL_CLEAR=0 --set VICTORY_NEUTRAL_CLEAR_MASKS=0 --set VICTORY_POOL_BEST_FIT=0 --set VICTORY_TEXTURE_PASS_ASIDE=0 --set VICTORY_LEVELS_SMALL_TILES=0"
+set "V5B_B19_KEEP=--set VICTORY_TAKE_BLOCKS=1 --set VICTORY_FLUSH_INLINE_KB=64 --set VICTORY_COPY_MIPS_FIX=1 --set VICTORY_SWEEP_PRESSURE=1 --set VICTORY_SWEEP_PRESSURE_SPARSE=1"
+set "V5B_B19_POOL=--set VICTORY_SWEEP_PRESSURE=1 --set VICTORY_SWEEP_PRESSURE_SPARSE=1 --set VICTORY_SWEEP_DRAIN=1 --set VICTORY_POOL_MAX_BLOCKS_MB=2688 --set VICTORY_SWEEP_PRESSURE_IDLE_S=20 --set VICTORY_SWEEP_PRESSURE_FLOOR_S=20 --set VICTORY_SWEEP_HELD_GRACE_S=20"
+set "V5B_B19_NEW=%V5B_B19_POOL% --set VICTORY_WINDOWS_BAR_MB=512 --set VICTORY_NEUTRAL_PLACED_DIM=1"
+set "V5B_B19_SET="
+if "%V5B_B19%"=="all" set "V5B_B19_SET=%V5B_B19_KEEP% %V5B_B19_OFF% %V5B_B19_NEW%"
+if "%V5B_B19%"=="1" set "V5B_B19_SET=%V5B_B19_OFF% %V5B_B19_NEW%"
+if "%V5B_B19%"=="2" set "V5B_B19_SET=%V5B_B19_POOL%"
+set "V5B_B19_AB="
+if defined V5B_WINDOW_GROW set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_WINDOW_GROW=%V5B_WINDOW_GROW% --set VICTORY_WINDOW_GROW_READONLY=%V5B_WINDOW_GROW% --set VICTORY_WINDOW_GROW_MARK_WRITES=%V5B_WINDOW_GROW%"
+if defined V5B_TEXSPK_PASS_MS set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_TEXSPK_PASS_MS=%V5B_TEXSPK_PASS_MS%"
+if defined V5B_POOL_MAX_MB set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_POOL_MAX_BLOCKS_MB=%V5B_POOL_MAX_MB%"
+if defined V5B_CLEAR set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_NEUTRAL_CLEAR=%V5B_CLEAR%"
+if defined V5B_DRAIN set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_SWEEP_DRAIN=%V5B_DRAIN%"
+if defined V5B_PLACED_DIM set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_NEUTRAL_PLACED_DIM=%V5B_PLACED_DIM%"
+if defined V5B_PRESSURE_FLOOR_S set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_SWEEP_PRESSURE_FLOOR_S=%V5B_PRESSURE_FLOOR_S%"
+if defined V5B_HELD_GRACE_S set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_SWEEP_HELD_GRACE_S=%V5B_HELD_GRACE_S%"
+if defined V5B_WINDOWS_BAR_MB set "V5B_B19_AB=%V5B_B19_AB% --set VICTORY_WINDOWS_BAR_MB=%V5B_WINDOWS_BAR_MB%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

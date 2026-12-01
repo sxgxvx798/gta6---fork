@@ -609,7 +609,18 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURECUBE_ARRAY: u32 = 10;
     let dimension = match view {
         View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        // B.19 (`VICTORY_NEUTRAL_PLACED_DIM=1`): a placed view of a texture whose view gives no
+        // dimension the stand-in has takes its resource's own, as a view without a description
+        // does (B.15); a multisampled one has none and stays null.
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            match neutral_placed_dim().then(|| placed_dim_fix(desc[1], crate::resource::placed_srv_dimension(resource))).flatten() {
+                Some(own) => {
+                    NULL_TEXTURE_WHY[NT_FIXED].fetch_add(1, Ordering::Relaxed);
+                    own
+                }
+                None => desc[1],
+            }
+        }
         // B.15: a view the title made without a description (the texture whole) has the
         // texture's own dimension; before, it got a null 2D view: black while its texture is
         // let go or uploaded (`b_sw_null_default` counts them either way).
@@ -692,7 +703,13 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             ),
         ),
         _ => {
-            NEUTRAL_NULL_KIND[null_kind(view)].fetch_add(1, Ordering::Relaxed);
+            let kind = null_kind(view);
+            NEUTRAL_NULL_KIND[kind].fetch_add(1, Ordering::Relaxed);
+            if kind == 1 {
+                NULL_TEXTURE_WHY[null_texture_reason(dimension)].fetch_add(1, Ordering::Relaxed);
+            } else if matches!(view, View::Placed(true, ..) | View::Unordered(..)) {
+                NULL_TEXTURE_WHY[NT_UAV].fetch_add(1, Ordering::Relaxed);
+            }
             null_for(view, at);
             return None;
         }
@@ -717,7 +734,11 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         neutral_of(kind)
     };
     let (Some(texture), Some(host)) = (texture, host()) else {
-        NEUTRAL_NULL_KIND[null_kind(view)].fetch_add(1, Ordering::Relaxed);
+        let kind = null_kind(view);
+        NEUTRAL_NULL_KIND[kind].fetch_add(1, Ordering::Relaxed);
+        if kind == 1 {
+            NULL_TEXTURE_WHY[NT_NO_STANDIN].fetch_add(1, Ordering::Relaxed);
+        }
         null_for(view, at);
         return None;
     };
@@ -832,6 +853,22 @@ mod neutral_why_tests {
         }
     }
 
+    /// B.19: null reasons and the placed dimension fix.
+    #[test]
+    fn null_reasons_and_placed_dimension() {
+        use super::{NT_MS, NT_NO_DIM, NT_OTHER_DIM, null_texture_reason, placed_dim_fix};
+        assert_eq!(null_texture_reason(6), NT_MS);
+        assert_eq!(null_texture_reason(7), NT_MS);
+        assert_eq!(null_texture_reason(0), NT_NO_DIM);
+        assert_eq!(null_texture_reason(11), NT_OTHER_DIM);
+        for d in [2, 3, 4, 5, 8, 9, 10] {
+            assert_eq!(placed_dim_fix(d, Some(4)), None, "{d}");
+        }
+        assert_eq!(placed_dim_fix(0, Some(4)), Some(4));
+        assert_eq!(placed_dim_fix(6, None), None);
+        assert_eq!(placed_dim_fix(11, Some(5)), Some(5));
+    }
+
     /// B.18 (`VICTORY_NEUTRAL_CLEAR_MASKS`): BC1, A8 and the 16-bit formats with alpha join;
     /// R8 and BC4 UNORM are masks; normal maps (BC5), two channels and float stay gray.
     #[test]
@@ -894,7 +931,9 @@ pub(crate) static NEUTRAL_MASKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 
 /// the title's own null would, a null texture view reads black and alpha 0.
 pub(crate) static NEUTRAL_NULL_KIND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// [`NEUTRAL_NULL_KIND`]'s index for `view`.
+/// [`NEUTRAL_NULL_KIND`]'s index for `view`. B.19: a placed view of unordered access is no
+/// texture's to read (B.18 counted those with the textures): it is "other", as an unordered view
+/// of a resource is.
 fn null_kind(view: &View) -> usize {
     match view {
         View::Shader(r, desc) => {
@@ -904,9 +943,57 @@ fn null_kind(view: &View) -> usize {
                 1
             }
         }
-        View::Placed(_, resource, _) => usize::from(resource[0] != 1),
+        View::Placed(true, resource, _) => {
+            if resource[0] == 1 {
+                0
+            } else {
+                2
+            }
+        }
+        View::Placed(false, resource, _) => usize::from(resource[0] != 1),
         _ => 2,
     }
+}
+
+/// B.19: why texture views got a null view ([`NEUTRAL_NULL_KIND`] 1), since the start:
+/// multisampled, no dimension, another dimension the stand-in has not, the stand-in missing; and
+/// placed views of unordered access (not textures to read: B.18 counted them as textures), and
+/// placed views given their resource's dimension instead (`VICTORY_NEUTRAL_PLACED_DIM`).
+pub(crate) static NULL_TEXTURE_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) const NT_MS: usize = 0;
+pub(crate) const NT_NO_DIM: usize = 1;
+pub(crate) const NT_OTHER_DIM: usize = 2;
+pub(crate) const NT_NO_STANDIN: usize = 3;
+pub(crate) const NT_UAV: usize = 4;
+pub(crate) const NT_FIXED: usize = 5;
+
+/// [`NULL_TEXTURE_WHY`]'s index for a texture view of SRV `dimension` with no stand-in.
+fn null_texture_reason(dimension: u32) -> usize {
+    match dimension {
+        6 | 7 => NT_MS,
+        0 => NT_NO_DIM,
+        _ => NT_OTHER_DIM,
+    }
+}
+
+/// `VICTORY_NEUTRAL_PLACED_DIM=1` (RTX 5060 low-memory fork, B.19; off: as before): see
+/// [`placed_dim_fix`].
+fn neutral_placed_dim() -> bool {
+    crate::asked_for!("VICTORY_NEUTRAL_PLACED_DIM")
+}
+
+/// The dimension a placed texture view's stand-in takes: its view's when the stand-in has one of
+/// that kind (1D, 2D and their arrays, 3D, cubes); else its resource's own (`own`, from
+/// `crate::resource::placed_srv_dimension`: none for a multisampled one); `None`: as it is.
+///
+/// Why (B.18 run 20261201-181956): 592,083 null views of texture slots, 710 a second (black,
+/// alpha 0) where the stand-in was asked for. A view of no dimension the stand-in knows got
+/// `null_for` whatever its texture.
+fn placed_dim_fix(view_dimension: u32, own: Option<u32>) -> Option<u32> {
+    if matches!(view_dimension, 2..=5 | 8..=10) {
+        return None;
+    }
+    own
 }
 
 /// The stand-in of 0 in every channel for masks ([`neutral_clear_masks`] 2), made once.
