@@ -17,6 +17,11 @@ const MAX_ENCODED_RUN: usize = 512;
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
 ];
+/// Extensions allowed only under a folder (owner's decision, 2026-12-01):
+/// `rtx5060/` holds this fork's own measurements (per-second telemetry and
+/// monitor CSVs) and its patch exports (`git format-patch` of its own
+/// commits). Text only; the size, NUL and encoded-run checks still apply.
+const ALLOWED_UNDER: &[(&str, &[&str])] = &[("rtx5060/", &["csv", "patch"])];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
@@ -151,7 +156,12 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let allowed = ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
-            .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
+            .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e))
+        || ext.as_deref().is_some_and(|e| {
+            ALLOWED_UNDER
+                .iter()
+                .any(|(dir, exts)| path.starts_with(dir) && exts.contains(&e))
+        });
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
@@ -229,6 +239,14 @@ mod tests {
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn csv_and_patch_pass_only_under_rtx5060() {
+        assert!(check("rtx5060/benchmarks/v5/run_internal.csv", b"elapsed_s,frames\n1.00,30\n").is_empty());
+        assert!(check("rtx5060/patches/v1/0001-x.patch", b"diff --git a/x b/x\n").is_empty());
+        assert!(!check("crates/x/data.csv", b"a,b\n").is_empty());
+        assert!(!check("rtx5060/benchmarks/blob.bin", b"x").is_empty());
     }
 
     #[test]

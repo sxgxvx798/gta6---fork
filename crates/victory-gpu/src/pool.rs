@@ -163,7 +163,7 @@ const DRAIN_GIVE_UP_MS: u64 = 30_000;
 const DRAIN_AGAIN_MS: u64 = 120_000;
 const DRAIN_YOUNG_MS: u64 = 10_000;
 
-pub(crate) static DRAIN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) static DRAIN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const D_CHOSEN: usize = 0;
 const D_EMPTIED: usize = 1;
 const D_GIVEN_UP: usize = 2;
@@ -172,11 +172,67 @@ const D_MOVED_BYTES: usize = 4;
 const D_MOVED_COLD: usize = 5;
 const D_WROTE: usize = 6;
 const D_SLOTS: usize = 7;
+/// Times the V5.9 breaker stopped moves ([`note_moves`]).
+const D_BROKEN: usize = 8;
 
 pub(crate) fn note_moves(n: u64, bytes: u64, cold: u64, wrote: u64, slots: u64) {
-    for (i, &v) in [n, 0, 0, n, bytes, cold, wrote, slots].iter().enumerate() {
+    // (V5.4 added `n` to D_CHOSEN too: the CSV's pool_drain_chosen counted
+    // moved textures, not blocks chosen.)
+    for (i, &v) in [0, 0, 0, n, bytes, cold, wrote, slots].iter().enumerate() {
         DRAIN[i].fetch_add(v, Ordering::Relaxed);
     }
+    if bytes > 0 && MOVED_SINCE_EMPTIED.fetch_add(bytes, Ordering::Relaxed) + bytes >= MOVES_BREAK_BYTES {
+        // Moving without blocks emptying: the moves cost uploads and second
+        // copies and give nothing back. Stop, give up the draining blocks,
+        // and try again later ([`moves_allowed`], `Pool::choose_drain`).
+        MOVED_SINCE_EMPTIED.store(0, Ordering::Relaxed);
+        MOVES_PAUSED_UNTIL.store(now() + MOVES_PAUSE_MS, Ordering::Relaxed);
+        GIVE_UP_ALL.store(true, Ordering::Relaxed);
+        DRAIN[D_BROKEN].fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            "texture pool moves: {} MiB moved and no block emptied; moves paused for {} s",
+            MOVES_BREAK_BYTES >> 20,
+            MOVES_PAUSE_MS / 1000
+        );
+    }
+}
+
+/// Slots made due for moved textures (`HostHeap::texture_slots_moved`).
+pub(crate) fn note_move_slots(slots: u64) {
+    DRAIN[D_SLOTS].fetch_add(slots, Ordering::Relaxed);
+}
+
+/// V5.9 breaker: bytes moved since a draining block last emptied, and how
+/// many may go so before moves stop. Each draining block holds at most a
+/// block of live bytes; 16 drain at once at most, so a working compaction
+/// empties one well before 1 GiB has moved.
+static MOVED_SINCE_EMPTIED: AtomicU64 = AtomicU64::new(0);
+const MOVES_BREAK_BYTES: u64 = 1 << 30;
+const MOVES_PAUSE_MS: u64 = 120_000;
+static MOVES_PAUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+static GIVE_UP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether textures may be moved out of draining blocks now: not while the
+/// breaker holds ([`note_moves`]), and not with the card's memory at 95 % of
+/// its budget or more, or the PC's memory pressured: a move makes the new
+/// copy before the old one goes (V5.5 run: VRAM went past the budget,
+/// 3,444 Streamline VRAM warnings, 2,065 reclaims).
+pub(crate) fn moves_allowed(memory: Option<[u64; 4]>) -> bool {
+    if now() < MOVES_PAUSED_UNTIL.load(Ordering::Relaxed) {
+        return false;
+    }
+    if crate::residency::pressured() {
+        return false;
+    }
+    !memory.is_some_and(|[budget, used, ..]| u128::from(used) * 100 >= u128::from(budget) * 95)
+}
+
+/// For telemetry: blocks chosen to drain, drained empty and given back,
+/// given up on; textures moved out and their bytes; live textures tracked.
+pub(crate) fn drain_counts() -> [u64; 8] {
+    let d = |i: usize| DRAIN[i].load(Ordering::Relaxed);
+    let tracked = if tracking() { TEXTURES.try_lock().map_or(0, |p| p.live.len() as u64) } else { 0 };
+    [d(D_CHOSEN), d(D_EMPTIED), d(D_GIVEN_UP), d(D_MOVED), d(D_MOVED_BYTES), tracked, d(D_SLOTS), d(D_BROKEN)]
 }
 
 /// Number of frames a texture must be unused before being moved from hot blocks
@@ -573,7 +629,11 @@ impl<B: Clone> Pool<B> {
         if known {
             // Known to fit no existing block.
         } else if ripe.fullest {
-            let fits = |b: &&Block<B>| ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
+            // A draining block gets no new piece: what moves out of it must
+            // land elsewhere, or compaction never ends (tapin 3dba942c).
+            let fits = |b: &&Block<B>| {
+                b.draining == 0 && ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a)
+            };
             let mut order: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(fits).map(|b| (b.room, i))).collect();
             order.sort_unstable();
@@ -588,6 +648,7 @@ impl<B: Clone> Pool<B> {
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && block.draining == 0
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
@@ -599,7 +660,7 @@ impl<B: Clone> Pool<B> {
         if found.is_none() && !known && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(|b| b.draining == 0).map(|b| (b.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -629,7 +690,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.draining == 0 && b.free.whole(BLOCK)).count();
             if empty < ripe.ahead
                 && ripe.grow == Grow::Yes
                 && let Some(memory) = self.grow(now, &mut make)
@@ -701,6 +762,15 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                    // A block that drained goes back whatever the spare
+                    // ones ([`drain_on`]): that is what it drained for.
+                    if block.as_ref().is_some_and(|b| b.draining != 0) {
+                        *block = None;
+                        self.given += 1;
+                        DRAIN[D_EMPTIED].fetch_add(1, Ordering::Relaxed);
+                        MOVED_SINCE_EMPTIED.store(0, Ordering::Relaxed);
+                        continue;
+                    }
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -752,6 +822,17 @@ impl<B: Clone> Pool<B> {
                 DRAIN[D_GIVEN_UP].fetch_add(1, Ordering::Relaxed);
                 self.no_fit = None;
             }
+        }
+        if GIVE_UP_ALL.swap(false, Ordering::Relaxed) {
+            for block in self.blocks.iter_mut().flatten().filter(|b| b.draining != 0) {
+                block.draining = 0;
+                block.again_at = now + DRAIN_AGAIN_MS;
+                DRAIN[D_GIVEN_UP].fetch_add(1, Ordering::Relaxed);
+            }
+            self.no_fit = None;
+        }
+        if now < MOVES_PAUSED_UNTIL.load(Ordering::Relaxed) {
+            return;
         }
         let draining = self.blocks.iter().flatten().filter(|b| b.draining != 0).count();
         if compact_on() {
@@ -1060,6 +1141,8 @@ struct Reclaim {
     piece: Piece,
     /// What [`counted`] was told of it.
     small: u64,
+    /// The texture's address, for [`Pool::live`].
+    texture: usize,
 }
 
 struct Methods([*const (); 3]);
@@ -1098,7 +1181,12 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             counted(gone.piece, gone.small, false);
-            lock(&TEXTURES).give(gone.piece, now());
+            let mut pool = lock(&TEXTURES);
+            // (Only its own entry: the address may already be another's.)
+            if pool.live.get(&gone.texture).map(|&(block, _)| block) == Some(gone.piece.block) {
+                pool.live.remove(&gone.texture);
+            }
+            pool.give(gone.piece, now());
         }
         left
     }
@@ -1283,7 +1371,13 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: u64) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        small,
+        texture: texture.as_raw() as usize,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1391,6 +1485,11 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             counted(piece, small, true);
+            // What [`moving`] finds: without it nothing ever moved out of a
+            // draining block (V5.3/V5.4 ported the choice, not this).
+            if tracking() {
+                lock(&TEXTURES).live.insert(made.as_raw() as usize, (piece.block, piece.len));
+            }
             give_back_with(&made, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -1486,6 +1585,29 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn draining_blocks_take_no_pieces_and_go_back_once_empty() {
+        let mut pool = Pool::new(STAGING_KEPT);
+        let (first, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        assert_eq!(first.block, 0);
+        pool.live.insert(0x1000, (first.block, first.len));
+        pool.blocks[0].as_mut().unwrap().draining = 1;
+        // The live texture of a draining block is what moves.
+        assert_eq!(pool.moving(false).get(&0x1000), Some(&1));
+        // A new piece never lands in the draining block, though it has room.
+        let (next, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(2)).unwrap();
+        assert_ne!(next.block, 0);
+        // Once its last piece rests out, the drained block goes back even
+        // where spare empty blocks would be kept.
+        pool.live.remove(&0x1000);
+        pool.give(first, 0);
+        let before = DRAIN[D_EMPTIED].load(Ordering::Relaxed);
+        pool.reclaim(REST, STAGING_KEPT, true);
+        assert!(pool.blocks[0].is_none());
+        assert!(DRAIN[D_EMPTIED].load(Ordering::Relaxed) > before);
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]

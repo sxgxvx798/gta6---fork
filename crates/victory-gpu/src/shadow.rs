@@ -2842,9 +2842,64 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
+///
+/// V5.8, ported from crbns/victory-tapin 7343b3e6 (r18 "WC BAR flicker
+/// fix"), tapin's notes: run 20261127-212048 (first with it, RTX 3070):
+/// 3,247 buffers, 435 MB, cpu_prepare 47 -> 35 ms, but the ground flickered
+/// and a head's vertices went to one point. 3,189 of those buffers were
+/// under 1 MiB: the small buffers shaders write were left on the card too,
+/// their title memory then held older bytes, and a refresh of a 64 KiB page
+/// the title wrote (small buffers share pages) put those over what shaders
+/// wrote. So now ([`wc_bar_takes`], [`Shadow::gpu_writes`]):
+/// - a buffer shaders may write goes to the mapping only from
+///   [`wc_bar_written_min`] up (never with `VICTORY_WC_BAR_READONLY=1`);
+///   one they may not, at any size;
+/// - shader writes declared in a mapped copy follow the rule two-sided
+///   copies follow: left on the card only with `VICTORY_WC_NO_BACK=1` from
+///   `VICTORY_WC_NO_BACK_MIN_KB` up, else fetched back;
+/// - `VICTORY_WC_BAR_LEAVE_ALL=1`: as before the fix (every buffer, every
+///   write left): the flickering V4 behaviour, for A/B only.
+/// The fence (`VICTORY_WC_BAR_FENCED`) and `VICTORY_WC_KEEP_WRITTEN` parts
+/// of 7343b3e6 are not ported (both off by default there).
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_WC_BAR_LEAVE_ALL=1`: [`wc_bar`] as first made (every
+/// write-combined buffer mapped, whatever shaders do, and all their writes
+/// left on the card). Reproduces the flicker; for A/B only.
+fn wc_bar_leave_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_BAR_LEAVE_ALL"))
+}
+
+/// `VICTORY_WC_BAR_READONLY=1`: only buffers shaders may not write (made
+/// without unordered access) go to the mapping; the rest keep two sides.
+fn wc_bar_readonly() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_BAR_READONLY"))
+}
+
+/// The smallest buffer shaders may write that goes to the mapping, in bytes
+/// (`VICTORY_WC_BAR_WRITTEN_MIN_KB`). Unset: with `VICTORY_WC_NO_BACK=1` its
+/// `VICTORY_WC_NO_BACK_MIN_KB` (the buffers whose shader writes stay on the
+/// card with two sides as well), else none (`u64::MAX`).
+fn wc_bar_written_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        match std::env::var("VICTORY_WC_BAR_WRITTEN_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(kb) => kb.saturating_mul(1024),
+            None if wc_no_back() => wc_no_back_min(),
+            None => u64::MAX,
+        }
+    })
+}
+
+/// Whether [`wc_bar`] maps a write-combined title buffer of `len` bytes;
+/// `unordered`: shaders may write it. One it does not keeps two sides.
+fn wc_bar_takes(len: u64, unordered: bool) -> bool {
+    wc_bar_leave_all() || !unordered || !wc_bar_readonly() && len >= wc_bar_written_min()
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3965,9 +4020,13 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        // A mapped copy's under the same rule as one with two sides (but
+        // with `VICTORY_WC_BAR_LEAVE_ALL=1`): small results the title reads
+        // back, and bytes a refresh of a shared page would put back over
+        // (tapin 7343b3e6).
+        let no_back = wc_no_back() && self.len >= wc_no_back_min();
+        let bar = self.mapped && !self.window;
+        if (self.card.is_some() && no_back || bar && (no_back || wc_bar_leave_all())) && self.write_combined() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
@@ -4394,6 +4453,23 @@ impl Shadow {
         }
     }
 
+    /// [`Shadow::changed`] of each of `runs`, under one lock (trustno1
+    /// #2530: one lock a refresh part instead of one each 4 KiB).
+    fn changed_many(&self, runs: &[(usize, usize)]) {
+        if !keeps() || runs.iter().all(|r| r.0 >= r.1) {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for &(from, to) in runs.iter().filter(|r| r.0 < r.1) {
+            for piece in self.pieces(from, to) {
+                kept.0[piece] = false;
+            }
+        }
+    }
+
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
@@ -4786,8 +4862,13 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                // (Stored only when it changes: a shared line every part
+                // of a refresh wrote; trustno1 #2530.)
+                let prev = self.watched.load(Ordering::Relaxed);
+                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                if next != prev {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -4921,7 +5002,7 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() { runs } else { by_parts(runs, &again_at, &crate::watch::parts_written(&again_at)) };
         if refresh_split() {
             for &(a, b, known) in &runs {
                 REFRESH_SPLIT[if known { 3 } else { 2 }].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -5018,6 +5099,8 @@ impl Shadow {
                 at = next;
             }
         }
+        let mut dirty: Vec<(usize, usize)> = Vec::new();
+        let mut echo = [0u64; 2];
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5036,17 +5119,30 @@ impl Shadow {
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo[0] += (next - at) as u64;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo[1] += (next - at) as u64;
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        let (lo, hi) = (at - start, next - start);
+                        match dirty.last_mut() {
+                            Some((_, end)) if *end == lo => *end = hi,
+                            _ => dirty.push((lo, hi)),
+                        }
                     }
                     at = next;
                 }
             }
         });
+        // Counters and marks once for the whole range (trustno1 #2530).
+        for (i, &n) in echo.iter().enumerate() {
+            if n != 0 {
+                ECHO[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        if !dirty.is_empty() {
+            self.changed_many(&dirty);
+            self.card_changed_runs(dirty.into_iter());
+        }
         to - from
     }
 
@@ -5071,6 +5167,12 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let upcheck = crate::host::upcheck::on();
+        // What changed and the counters, noted once after the loop (trustno1
+        // #2530: the locks of `changed`/`card_changed_runs` and four shared
+        // counters were taken for each 64 KiB page).
+        let mut send = [0u64; 4];
+        let mut all_runs: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5084,25 +5186,37 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let was = upcheck.then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let base = at - start;
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                    match all_runs.last_mut() {
+                        Some((_, end)) if *end == base + a => *end = base + a + len,
+                        _ => all_runs.push((base + a, base + a + len)),
+                    }
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                send[0] += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    send[1] += n as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                send[2] += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                send[3] += runs.len() as u64;
                 at += n;
             }
         });
+        if !all_runs.is_empty() {
+            self.changed_many(&all_runs);
+            self.card_changed_runs(all_runs.into_iter());
+        }
+        for (i, &n) in send.iter().enumerate() {
+            if n != 0 {
+                SEND[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
         to - from
     }
 
@@ -5813,6 +5927,9 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// Whether shaders may write it (the title made it with
+    /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`; `true` when not known).
+    unordered: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5887,11 +6004,18 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_buffer(resource, start, len, true);
+}
+
+/// [`register`], saying whether shaders may write the buffer (`unordered`:
+/// its title resource allows unordered access; [`wc_bar_takes`]).
+pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, unordered: bool) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            unordered,
         },
     );
 }
@@ -6052,8 +6176,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
+        // Not one shaders may write that `wc_bar_takes` keeps with two sides.
         if wc_bar()
             && is_write_combined(key.0, len)
+            && wc_bar_takes(len, entry.unordered)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
             crate::host::name(&buffer, || {

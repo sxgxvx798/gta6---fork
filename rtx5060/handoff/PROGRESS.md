@@ -87,3 +87,14 @@
   - Добавлено поле `Hosted.cold_move` для телеметрии.
 - Оба драйна/компакта выключены по умолчанию для совместимости с V4. Полная функциональность доступна с `VICTORY_POOL_DRAIN=1` или `VICTORY_POOL_COMPACT=1`.
 - Собран release бинарник V5.4 (12 MB, 582/582 тестов PASS) в `G:\gta\VICTORY_5060_DEV\victory_v5.4.exe`.
+
+---
+
+## Phase 5 (cloud session, 2026-11-30 ~20:10–22:00 UTC)
+- Cloned 40 forks (git, blobless); trustno1/main is ~2,250 commits past our base `63b902fe`.
+- Found the V5.3/V5.4 compaction no-op (`Pool::live` never filled) and fixed it (V5.5, `4df00ac`), plus `pool_*` CSV columns.
+- V5.6 `3fd13e3`: adapted trustno1 #2530; V5.7 `f144794`: KEPT fast path from #2604; V5.8 `7fcbe35`: tapin `7343b3e6` WC BAR fix core.
+- #2814/#2854/#2607 and midrange `cbb78916` not ported (code absent in our base / write-watch conflicts).
+- V5 launchers in `rtx5060/profiles/v5/` (WC_BAR=0, NEUTRAL_ALPHA=128 default, compaction off in STABLE).
+- Reports: `rtx5060/docs/v5/` (FORK_RESEARCH_V5, PATCH_COMPATIBILITY_MATRIX, CHANGELOG_V5, FINAL_REPORT_V5).
+- Verified only: `cargo check --workspace --tests` (x86_64-pc-windows-msvc) and translator hash b1d978cb…c89. No Windows build, no gameplay.

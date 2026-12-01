@@ -4,6 +4,8 @@
 > **Target Machine:** GIGABYTE GAMING A16 3VH — AMD Ryzen 7 260 (Zen 4) · NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM) · 16 GB DDR5-5600 RAM · Windows 11 Pro  
 > **Current Code State:** Branch `main` = `v5-compaction` (`5aa2b6f5`, V5.4 code) + complete organized project archive in [`rtx5060/`](rtx5060/)
 
+> **V5 (30.11.2026, cloud):** branch `claude/project-thread-xe12zq` adds V5.5–V5.8 (pool compaction that really moves textures, shadow/write-watch lock trims, tapin WC BAR flicker fix) and launchers in [`rtx5060/profiles/v5/`](rtx5060/profiles/v5/) with `VICTORY_WC_BAR=0`. Reports: [`rtx5060/docs/v5/`](rtx5060/docs/v5/) (`FINAL_REPORT_V5.md` first). **Nothing in V5.5+ is verified in gameplay yet.**
+
 If you are an AI agent or developer taking over this project, **read [`rtx5060/handoff/HANDOFF.md`](rtx5060/handoff/HANDOFF.md) first.**
 
 ---

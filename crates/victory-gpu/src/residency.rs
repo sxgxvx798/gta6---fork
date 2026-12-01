@@ -126,22 +126,29 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 #[cfg(test)]
 fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
-    next_pressure_with_shared(was, physical, commit, 0, tight)
+    next_pressure_with_shared(was, physical, commit, [0, 0], tight)
 }
 
-fn next_pressure_with_shared(was: bool, physical: u64, commit: u64, shared_gpu: u64, tight: bool) -> bool {
+/// `shared` = DXGI non-local [used, budget] (budget 0: not known, not looked at).
+fn next_pressure_with_shared(was: bool, physical: u64, commit: u64, shared: [u64; 2], tight: bool) -> bool {
     if tight {
         // On 16 GB Windows 11 with Memory Compression ON, `ullAvailPhys` normally
         // sits at 200-600 MiB during open-world play while Standby/Compressed RAM
         // and the pagefile back 20+ GiB of free commit. Enter soft pressure when
         // commit <= 3 GiB, free physical <= 192 MiB, OR DXGI Shared GPU Memory
-        // crosses 4 GiB (indicating VRAM-to-RAM spillover on an 8 GB GPU).
-        // Exit with generous hysteresis (commit >= 4.5 GiB, phys >= 384 MiB,
-        // shared GPU < 3.5 GiB) so idle pools trim cleanly without 1 Hz thrashing.
+        // reaches 85 % of its budget; exit at commit >= 4.5 GiB, phys >= 384 MiB
+        // and shared < 75 % of budget.
+        // V5.10: V4.3's absolute shared rule (in at 4 GiB, out under 3.5 GiB)
+        // held pressure from the first minute to the end of every V5 run: the
+        // RTX 5060 laptop uses 3.9-5.1 GB of a 7.0 GB shared budget in steady
+        // play (diag_v5_20261201-003151: 452 of 467 s pressured; that also
+        // kept V5.9's compaction from ever moving a texture).
+        let [used, budget] = shared;
+        let shared_at = |percent: u64| budget != 0 && used >= budget / 100 * percent;
         if was {
-            physical < 384 * MIB || commit < 4608 * MIB || shared_gpu >= 3584 * MIB
+            physical < 384 * MIB || commit < 4608 * MIB || shared_at(75)
         } else {
-            physical <= 192 * MIB || commit <= 3 * GIB || shared_gpu >= 4096 * MIB
+            physical <= 192 * MIB || commit <= 3 * GIB || shared_at(85)
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -154,14 +161,15 @@ fn next_pressure_with_shared(was: bool, physical: u64, commit: u64, shared_gpu: 
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
-    let shared_gpu = crate::host::host()
+    let shared = crate::host::host()
         .and_then(|h| h.video_memory())
-        .map_or(0, |m| m[3]);
+        .map_or([0, 0], |m| [m[3], m[2]]);
+    let shared_gpu = shared[0];
     AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
     AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure_with_shared(was, physical, commit, shared_gpu, tight_host_ram());
+    let pressure = next_pressure_with_shared(was, physical, commit, shared, tight_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -262,12 +270,14 @@ mod tests {
         assert!(next_pressure_for(false, 180 * MIB, 20 * GIB, true));
         assert!(next_pressure_for(true, 300 * MIB, 20 * GIB, true));
         assert!(!next_pressure_for(true, 400 * MIB, 20 * GIB, true));
-        // Shared GPU memory spillover hysteresis on 16 GB + 8 GB VRAM:
-        // enters at >= 4096 MiB shared GPU use, exits below 3584 MiB.
-        assert!(!next_pressure_with_shared(false, 600 * MIB, 15 * GIB, 3900 * MIB, true));
-        assert!(next_pressure_with_shared(false, 600 * MIB, 15 * GIB, 4200 * MIB, true));
-        assert!(next_pressure_with_shared(true, 600 * MIB, 15 * GIB, 3700 * MIB, true));
-        assert!(!next_pressure_with_shared(true, 600 * MIB, 15 * GIB, 3400 * MIB, true));
+        // Shared GPU memory against its budget (7168 MiB on the 16 GB laptop):
+        // steady play at 3.9-5.1 GB is no pressure; in at 85 %, out under 75 %.
+        let budget = 7168 * MIB;
+        assert!(!next_pressure_with_shared(false, 600 * MIB, 15 * GIB, [5100 * MIB, budget], true));
+        assert!(next_pressure_with_shared(false, 600 * MIB, 15 * GIB, [6200 * MIB, budget], true));
+        assert!(next_pressure_with_shared(true, 600 * MIB, 15 * GIB, [5500 * MIB, budget], true));
+        assert!(!next_pressure_with_shared(true, 600 * MIB, 15 * GIB, [5300 * MIB, budget], true));
+        assert!(!next_pressure_with_shared(false, 600 * MIB, 15 * GIB, [7000 * MIB, 0], true));
     }
 
     #[test]
