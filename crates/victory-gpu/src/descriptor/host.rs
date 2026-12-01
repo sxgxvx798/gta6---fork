@@ -20,6 +20,18 @@ use crate::host::host;
 /// is bound as its own root SRV when a shader reads guest view addresses.
 pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
+/// Outcome of attempting to evict a title descriptor slot pinning a dead render
+/// target ([`HostHeap::texture_slot_evicted_raw`]).
+pub(crate) enum DeadRtSlotEvict {
+    /// Slot lock is busy or its key was invalidated while still holding the expected resource.
+    Busy,
+    /// Slot was already cleared or now points to a different resource.
+    Skipped,
+    /// Slot was reset; holds any replaced `ID3D12Resource` so the caller can
+    /// verify COM refcounts before retiring it via [`crate::host::retire_resource`].
+    Evicted(Option<ID3D12Resource>),
+}
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -2367,13 +2379,27 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        self.ordered_with(max, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
+        self.ordered_mode(max, |index| crate::sampled::sampled_lately(index, 60) == Some(true), queue_fresh_first())
     }
 
+    #[cfg(test)]
     fn ordered_with(
         self,
         max: usize,
+        hot_slot: impl FnMut(u32) -> bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_mode(max, hot_slot, false)
+    }
+
+    /// [`Due::ordered_with`]; with `fresh_first` (B.16, `VICTORY_QUEUE_FRESH_FIRST=1`)
+    /// the slots never uploaded (`fresh`: they show a stand-in, white or black,
+    /// until served) come before the slots written again (`again`: they still
+    /// show the texture they had), after the hot ones as always.
+    fn ordered_mode(
+        self,
+        max: usize,
         mut hot_slot: impl FnMut(u32) -> bool,
+        fresh_first: bool,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
@@ -2413,58 +2439,80 @@ impl Due {
             known.resize(order.len(), None);
         }
 
-        let need = max - order.len();
-        if need > 0 && !again.is_empty() {
-            // By the number of the write, counted over the run.
-            if again.len() > need {
-                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
-                again.truncate(need);
+        let take_again = |again: &mut Vec<(u32, u64, u32)>, order: &mut Vec<(u32, u64)>, known: &mut Vec<Option<Checked>>| {
+            // (Fresh ones served first have no `known` yet: none.)
+            known.resize(order.len(), None);
+            let need = max - order.len();
+            if need > 0 && !again.is_empty() {
+                // By the number of the write, counted over the run.
+                if again.len() > need {
+                    again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                    again.truncate(need);
+                }
+                again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                for &(index, write, checked_pos) in again.iter() {
+                    order.push((index, write));
+                    known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+                }
             }
-            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            for &(index, write, checked_pos) in &again {
-                order.push((index, write));
-                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
-            }
-        }
-
-        let need = max - order.len();
-        if need > 0 && !fresh.is_empty() {
-            if fresh.len() > need {
-                // Only select the `top_n` newest and `bot_n` oldest entries
-                // instead of sorting the entire fresh backlog.
-                let top_n = need.div_ceil(2);
-                let bot_n = need / 2;
-                fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
-                let (top, rest) = fresh.split_at_mut(top_n);
-                top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                if bot_n > 0 {
-                    rest.select_nth_unstable_by_key(bot_n, |e| e.1);
-                    let bot = &mut rest[..bot_n];
-                    bot.sort_unstable_by_key(|e| e.1);
-                    for i in 0..bot_n {
-                        order.push(top[i]);
-                        order.push(bot[i]);
+        };
+        let take_fresh = |fresh: &mut Vec<(u32, u64)>, order: &mut Vec<(u32, u64)>, known: &mut Vec<Option<Checked>>| {
+            known.resize(order.len(), None);
+            let need = max - order.len();
+            if need > 0 && !fresh.is_empty() {
+                if fresh.len() > need {
+                    // Only select the `top_n` newest and `bot_n` oldest entries
+                    // instead of sorting the entire fresh backlog.
+                    let top_n = need.div_ceil(2);
+                    let bot_n = need / 2;
+                    fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
+                    let (top, rest) = fresh.split_at_mut(top_n);
+                    top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                    if bot_n > 0 {
+                        rest.select_nth_unstable_by_key(bot_n, |e| e.1);
+                        let bot = &mut rest[..bot_n];
+                        bot.sort_unstable_by_key(|e| e.1);
+                        for i in 0..bot_n {
+                            order.push(top[i]);
+                            order.push(bot[i]);
+                        }
+                    }
+                    if top_n > bot_n {
+                        order.push(top[bot_n]);
+                    }
+                } else {
+                    fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                    let (mut new, mut old) = (0, fresh.len());
+                    while new < old && order.len() < max {
+                        order.push(fresh[new]);
+                        new += 1;
+                        if new < old && order.len() < max {
+                            old -= 1;
+                            order.push(fresh[old]);
+                        }
                     }
                 }
-                if top_n > bot_n {
-                    order.push(top[bot_n]);
-                }
-            } else {
-                fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                let (mut new, mut old) = (0, fresh.len());
-                while new < old && order.len() < max {
-                    order.push(fresh[new]);
-                    new += 1;
-                    if new < old && order.len() < max {
-                        old -= 1;
-                        order.push(fresh[old]);
-                    }
-                }
             }
+        };
+        if fresh_first {
+            take_fresh(&mut fresh, &mut order, &mut known);
+            take_again(&mut again, &mut order, &mut known);
+        } else {
+            take_again(&mut again, &mut order, &mut known);
+            take_fresh(&mut fresh, &mut order, &mut known);
         }
         known.resize(order.len(), None);
         (order, known)
     }
+}
+
+/// B.16 (P5): slots never uploaded before slots written again in the texture
+/// pass's order (`VICTORY_QUEUE_FRESH_FIRST=1`; off by default: again, then
+/// fresh). Driving, the new slots are the ones that show a stand-in (white)
+/// until the pass serves them; a slot written again still shows its texture.
+fn queue_fresh_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::asked_for!("VICTORY_QUEUE_FRESH_FIRST"))
 }
 
 impl TextureQueue {
@@ -4862,7 +4910,35 @@ impl HostHeap {
     /// When `expected_raw` is `Some(raw)`, the slot is only unmade if it still
     /// holds that exact `ID3D12Resource` pointer, preventing eviction of a new
     /// texture that concurrently reused the descriptor slot.
-    pub(crate) fn texture_slot_evicted_raw(&self, index: u32, expected_raw: Option<usize>) -> Option<bool> {
+    pub(crate) fn texture_slot_evicted_raw(&self, index: u32, expected_raw: Option<usize>) -> DeadRtSlotEvict {
+        let Some(_made) = self.made.try_lock(index) else {
+            return DeadRtSlotEvict::Busy;
+        };
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            // `make_again` can invalidate the key while retaining the old view.
+            return if expected_raw.is_some_and(|expected| self.raw_in(index) == Some(expected)) {
+                DeadRtSlotEvict::Busy
+            } else {
+                DeadRtSlotEvict::Skipped
+            };
+        }
+        if let Some(expected) = expected_raw
+            && self.raw_in(index) != Some(expected)
+        {
+            return DeadRtSlotEvict::Skipped;
+        }
+        // (A wait of `texture_slot_gone` begun for this slot is over.)
+        self.texture_slot_here(index);
+        DeadRtSlotEvict::Evicted(self.unmake_taking(index))
+    }
+
+    /// B.16: as before upstream #4736 (`VICTORY_RT_RECLAIM_FIX` not 1).
+    /// [`HostHeap::texture_slot_evicted`] by index alone, for dead render
+    /// targets' slots (`evict_dead_rt_slots`).
+    /// When `expected_raw` is `Some(raw)`, the slot is only unmade if it still
+    /// holds that exact `ID3D12Resource` pointer, preventing eviction of a new
+    /// texture that concurrently reused the descriptor slot.
+    pub(crate) fn texture_slot_evicted_raw_before(&self, index: u32, expected_raw: Option<usize>) -> Option<bool> {
         let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
             return Some(false);
@@ -4891,16 +4967,15 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
-    fn unmake(&self, index: u32) {
+    /// Makes host slot `index` null again and returns any replaced resource
+    /// without retiring it yet (caller must pass it to
+    /// [`crate::host::retire_resource`]). Under its lock ([`Made`]).
+    fn unmake_taking(&self, index: u32) -> Option<ID3D12Resource> {
         self.quick_is(index, 0);
-        let Some(key) = self.made.get(index) else {
-            return;
-        };
+        let key = self.made.get(index)?;
         self.made.set(index, 0);
         if key == 0 {
-            return;
+            return None;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_because(why::UNMAKE, &view, self.at(index)),
@@ -4913,7 +4988,15 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, kept);
+        self.keep_taking(index, kept)
+    }
+
+    /// Makes host slot `index` null again, as it is before its view is
+    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    fn unmake(&self, index: u32) {
+        if let Some(old) = self.unmake_taking(index) {
+            crate::host::retire_resource(old);
+        }
     }
 
     /// [`HostHeap::unmake`], but the slot shows the neutral texture (a 2D
@@ -5691,23 +5774,24 @@ impl HostHeap {
         }
     }
 
+    /// Slot `index` now views `resource` (or nothing of the host's), returning
+    /// any replaced resource without retiring it yet.
+    fn keep_taking(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        let slot = self.kept.get(index as usize)?;
+        use windows::core::Interface;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // The same again: nothing to retire.
+        if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            return None;
+        }
+        std::mem::replace(&mut *slot, resource)
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.keep_taking(index, resource) {
             crate::host::retire_resource(old);
         }
     }
@@ -10970,6 +11054,34 @@ void main() {
         assert_eq!(known[0], None);
         assert_eq!(known[1], None);
         assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+    }
+
+    /// B.16: with `VICTORY_QUEUE_FRESH_FIRST` the slots never uploaded come
+    /// before the ones written again (after the hot ones); off, as before.
+    #[test]
+    fn fresh_first_serves_new_slots_before_rewritten_ones() {
+        let make = || {
+            let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(32)), false);
+            // Slot 10: a checked recheck (written again).
+            q.written(10, 1, 1, false);
+            let w10 = q.entry(10).unwrap().write;
+            q.recheck(10, w10, 10, (0x1000, 4096), 0xdead_beef, 1, 1);
+            // Slot 12: brand-new, hot. Slot 13: brand-new, cold.
+            q.written(12, 3, 10, false);
+            q.written(13, 4, 10, false);
+            let mut due = Due::default();
+            let _ = q.collect_due_and_census_with(10, &mut due, |_| false);
+            due
+        };
+        let (before, known) = make().ordered_mode(3, |slot| slot == 12, false);
+        assert_eq!(before.iter().map(|&(s, _)| s).collect::<Vec<_>>(), vec![12, 10, 13]);
+        assert_eq!(known[1], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+        let (first, known) = make().ordered_mode(3, |slot| slot == 12, true);
+        assert_eq!(first.iter().map(|&(s, _)| s).collect::<Vec<_>>(), vec![12, 13, 10]);
+        assert_eq!(known, vec![None, None, Some((0x1000, 4096, 0xdead_beef, 1, 1))]);
+        // A pass of two: the recheck waits for the next one.
+        let (two, _) = make().ordered_mode(2, |slot| slot == 12, true);
+        assert_eq!(two.iter().map(|&(s, _)| s).collect::<Vec<_>>(), vec![12, 13]);
     }
 
     #[test]

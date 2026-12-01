@@ -2394,12 +2394,13 @@ pub(crate) fn evictable_dead_rt_slots(
         .collect()
 }
 
+/// B.16: the eviction of before upstream #4736 (`VICTORY_RT_RECLAIM_FIX` not 1).
 /// Resets title descriptor slots still pinning a dead render-target host copy
 /// (`expected_raw`) back to null and records them in `WAITING` (so a rare reuse
 /// remakes them via [`texture_made`]), without re-queuing them into the sampled
 /// texture pass. Returns `(reset_count, busy)`.
 #[cfg(windows)]
-pub(crate) fn evict_dead_rt_slots(
+pub(crate) fn evict_dead_rt_slots_before(
     resource: usize,
     expected_raw: usize,
     slots: &[(usize, u32)],
@@ -2416,7 +2417,7 @@ pub(crate) fn evict_dead_rt_slots(
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        let Some(evicted) = host.texture_slot_evicted_raw(index, Some(expected_raw)) else {
+        let Some(evicted) = host.texture_slot_evicted_raw_before(index, Some(expected_raw)) else {
             busy = true;
             continue;
         };
@@ -2431,6 +2432,86 @@ pub(crate) fn evict_dead_rt_slots(
         }
     }
     (n, busy)
+}
+
+/// Result of [`evict_dead_rt_slots`]. Holds every evicted slot's COM resource
+/// reference until dropped so the caller can check exact COM refcounts under
+/// `TEXTURES` / `r.host.made` regardless of `VICTORY_BURY_LAG` or concurrent
+/// `host::bury()`, then retires them via [`crate::host::retire_resource`] on
+/// drop (after resource locks are released).
+#[cfg(windows)]
+pub(crate) struct EvictedDeadRtSlots {
+    pub(crate) reset: u64,
+    pub(crate) busy: bool,
+    retired: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+}
+
+#[cfg(windows)]
+impl EvictedDeadRtSlots {
+    /// How many evicted slot COM references to `raw` are held in this guard.
+    pub(crate) fn held_refs_for(&self, raw: usize) -> u32 {
+        let count = self
+            .retired
+            .iter()
+            .filter(|res| windows::core::Interface::as_raw(*res) as usize == raw)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EvictedDeadRtSlots {
+    fn drop(&mut self) {
+        for res in self.retired.drain(..) {
+            crate::host::retire_resource(res);
+        }
+    }
+}
+
+/// Resets title descriptor slots still pinning a dead render-target host copy
+/// (`expected_raw`) back to null and records them in `WAITING` (so a rare reuse
+/// remakes them via [`texture_made`]), without re-queuing them into the sampled
+/// texture pass. Returns [`EvictedDeadRtSlots`], which holds the evicted slot
+/// COM references until dropped and retires them through
+/// [`crate::host::retire_resource`].
+#[cfg(windows)]
+pub(crate) fn evict_dead_rt_slots(
+    resource: usize,
+    expected_raw: usize,
+    slots: &[(usize, u32)],
+) -> EvictedDeadRtSlots {
+    let mut evicted = EvictedDeadRtSlots { reset: 0, busy: false, retired: Vec::new() };
+    for &(at, index) in slots {
+        // (The heap stays while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
+            continue;
+        };
+        match host.texture_slot_evicted_raw(index, Some(expected_raw)) {
+            host::DeadRtSlotEvict::Busy => {
+                evicted.busy = true;
+            }
+            host::DeadRtSlotEvict::Skipped => {}
+            host::DeadRtSlotEvict::Evicted(old) => {
+                drop(heaps);
+                if let Some(old) = old {
+                    evicted.retired.push(old);
+                }
+                let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+                let handles = waiting.entry(resource).or_default();
+                if !handles.contains(&handle) {
+                    handles.push(handle);
+                }
+                evicted.reset += 1;
+            }
+        }
+    }
+    evicted
 }
 
 /// Slot `index` of heap `at`, picked by index and put back to null by slot

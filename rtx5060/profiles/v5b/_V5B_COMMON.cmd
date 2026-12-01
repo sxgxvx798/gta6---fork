@@ -445,6 +445,61 @@ if defined V5B_ASK_LINES set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_HEAP_ASK_LIN
 if defined V5B_TEXBACK_BATCH set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_TEXBACK_BATCH=%V5B_TEXBACK_BATCH%"
 if defined V5B_FAST_NOOP set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_FLUSH_FAST_NOOP=%V5B_FAST_NOOP% --set VICTORY_FLUSH_FAST_NOOP_V2=%V5B_FAST_NOOP%"
 if defined V5B_FILLS_FAST set "V5B_B15_AB=%V5B_B15_AB% --set VICTORY_COPIES_FILLS_FAST=%V5B_FILLS_FAST%"
+
+rem B.16 (EXPERIMENTAL, empty unless V5B_B16 is set before a launcher: STABLE,
+rem B.11-B.15 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B16_GRAND_FORK_PR_SURVEY_AND_SOLUTIONS.md.
+rem   V5B_B16=all  everything below (1 to 5 together).
+rem   V5B_B16=1  P1 windows: WINDOW_GROW=1 + WINDOW_GROW_READONLY=1: windows
+rem              grow only while shaders never wrote them; a written cell gets
+rem              its whole window at once (no frame-late copy, B.11's wrong
+rem              colours). Columns b_win_ro_full, b_win_grown_written.
+rem   V5B_B16=2  P2 readback: LAND_BATCH=1: a copy's landed pieces in one job,
+rem              their guards opened a run at a time (upstream #3626). Columns
+rem              b_rb_land_* split readback_ms by stage.
+rem   V5B_B16=3  P3 CPU: REFRESH_APART=1 (a copy's distant ranges refreshed
+rem              apart, not their span; #4807) + RT_RECLAIM_FIX=1 (dead render
+rem              targets reclaimed with #4736's fixes; before: nothing freed,
+rem              slots remade every 5 s).
+rem   V5B_B16=4  P4 RAM: BUFFER_COPY_IDLE_S=30: copies of title buffers idle
+rem              30 s let go while the PC has under 4 GB free (#3500).
+rem   V5B_B16=5  P5 streaming: QUEUE_FRESH_FIRST=1 (new slots, which show a
+rem              stand-in, before rechecks), TARGETS_SETTLE=1 (the render
+rem              targets' reserve given back once they settle), LEVELS_SMALL_
+rem              TILES=8 (a texture's smallest levels get tiles without room:
+rem              blurred, not black; turing 3d57b92b3).
+rem   V5B_B16=none  nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B16_AB (last on
+rem the command line, so these win):
+rem   V5B_CARD_STEPS=1        green objects: card steps stage 1 instead of the
+rem                           play default 2 (midrange 932efad1e/f296a5fbc:
+rem                           stage 2 drew vehicles pure green; stage 1 none).
+rem   V5B_STEPS_LEARN=1       green objects, cheaper try: stage 2 learns the
+rem                           pages the title writes late (base switch).
+rem   V5B_TEXTURE_CAP_MB=2048 texture copies capped (#3397; more stand-ins).
+rem   V5B_BUF_IDLE_S=60  V5B_BUF_IDLE_FREE_MB=0  other idle-copy rules.
+rem   V5B_LAND_THREADS=6      landing threads (base: CPUs/4, 1 to 4).
+rem   V5B_SMALL_TILES=16      more tiles for the smallest levels.
+set "V5B_B16_P1=--set VICTORY_WINDOW_GROW=1 --set VICTORY_WINDOW_GROW_READONLY=1"
+set "V5B_B16_P2=--set VICTORY_LAND_BATCH=1"
+set "V5B_B16_P3=--set VICTORY_REFRESH_APART=1 --set VICTORY_RT_RECLAIM_FIX=1"
+set "V5B_B16_P4=--set VICTORY_BUFFER_COPY_IDLE_S=30"
+set "V5B_B16_P5=--set VICTORY_QUEUE_FRESH_FIRST=1 --set VICTORY_TARGETS_SETTLE=1 --set VICTORY_LEVELS_SMALL_TILES=8"
+set "V5B_B16_SET="
+if "%V5B_B16%"=="all" set "V5B_B16_SET=%V5B_B16_P1% %V5B_B16_P2% %V5B_B16_P3% %V5B_B16_P4% %V5B_B16_P5%"
+if "%V5B_B16%"=="1" set "V5B_B16_SET=%V5B_B16_P1%"
+if "%V5B_B16%"=="2" set "V5B_B16_SET=%V5B_B16_P2%"
+if "%V5B_B16%"=="3" set "V5B_B16_SET=%V5B_B16_P3%"
+if "%V5B_B16%"=="4" set "V5B_B16_SET=%V5B_B16_P4%"
+if "%V5B_B16%"=="5" set "V5B_B16_SET=%V5B_B16_P5%"
+set "V5B_B16_AB="
+if defined V5B_CARD_STEPS set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_CARD_STEPS=%V5B_CARD_STEPS%"
+if defined V5B_STEPS_LEARN set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_CARD_STEPS_LEARN=%V5B_STEPS_LEARN%"
+if defined V5B_TEXTURE_CAP_MB set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_TEXTURE_CAP_MB=%V5B_TEXTURE_CAP_MB%"
+if defined V5B_BUF_IDLE_S set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_BUFFER_COPY_IDLE_S=%V5B_BUF_IDLE_S%"
+if defined V5B_BUF_IDLE_FREE_MB set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_BUFFER_COPY_IDLE_FREE_MB=%V5B_BUF_IDLE_FREE_MB%"
+if defined V5B_LAND_THREADS set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_LAND_THREADS=%V5B_LAND_THREADS%"
+if defined V5B_SMALL_TILES set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_LEVELS_SMALL_TILES=%V5B_SMALL_TILES%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

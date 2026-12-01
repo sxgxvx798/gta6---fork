@@ -112,11 +112,15 @@ b_card_guarded,b_small_kept,b_title_own_mb,b_host_private_mb,\
 b_sub_ask_ms,b_sub_under_ms,b_sub_steps_ms,b_sub_refresh_ms,b_sub_refresh_one_ms,b_sub_copyfill_ms,b_sub_snap_ms,\
 b_sub_cardcopy_ms,b_sub_send_ms,b_sub_lock_wait_ms,b_sub_flight_wait_ms,b_sub_heaps_ms,b_cp_send_copied_ms,\
 b_rb_texback_ms,b_rb_texback_n,b_rust_live_mb,b_rust_big_mb,b_snapshot_pool_mb,b_title_sections_mb,\
-b_heap_compact_ms,b_heap_compact_mb,b_sw_null_default,b_sw_default_given,b_from_base_other\n";
+b_heap_compact_ms,b_heap_compact_mb,b_sw_null_default,b_sw_default_given,b_from_base_other,\
+b_rb_land_gather_ms,b_rb_land_scan_ms,b_rb_land_card_ms,b_rb_land_card_all_ms,b_rb_land_back_ms,b_rb_land_lock_ms,\
+b_rb_land_notes_ms,b_rb_land_done_ms,b_rb_land_readbacks_ms,b_rb_land_rest_ms,b_rb_land_jobs,b_rb_land_pieces,b_rb_land_new_mb,\
+b_win_ro_full,b_win_grown_written,b_win_ro_full_mb,b_buf_idle_let_go,b_buf_idle_ram_mb,b_rt_reclaimed,b_rt_reclaimed_mb,\
+b_refresh_apart\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 203;
+const COLUMNS: usize = 224;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -363,6 +367,41 @@ pub(crate) fn record(w: FrameWindow) {
     let [null_default, default_given] =
         crate::descriptor::host::NEUTRAL_DEFAULT.each_ref().map(|n| n.load(Ordering::Relaxed));
     let from_base_other = crate::descriptor::host::FROM_BASE_OTHER.load(Ordering::Relaxed);
+    // B.16: the buffer copy-back at landing (`readback_ms`) by stage, ms a frame
+    // (`crate::land::TOTALS`, as the frame-rate line's "landing per frame" splits it): which
+    // pieces to fetch, looking through copies in the PC's memory (beside the fetch and after),
+    // merging what was fetched (until the last job, and on all threads), merging the others,
+    // waiting for the title's bytes going in, opening or noting guards, ranges done with,
+    // read-backs/lists and the title told, the rest; then jobs, pieces and MB of 4 KiB pages
+    // with a new byte, a frame. Since the start: windows made whole because their cell is
+    // written (`VICTORY_WINDOW_GROW_READONLY`), windows shaders write grown (the frame-late
+    // cases), MB the whole cells added; idle title buffer copies let go
+    // (`VICTORY_BUFFER_COPY_IDLE_S`) and their MB of the PC's memory; dead render targets the
+    // 5 s reclaim let go and their MB (`VICTORY_RT_RECLAIM_FIX` or not); ranges a submission
+    // refreshed apart (`VICTORY_REFRESH_APART`).
+    static LAND_BEFORE: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+    let land: Vec<f64> = (0..crate::land::stat::COUNT)
+        .map(|i| since(&LAND_BEFORE[i], crate::land::TOTALS[i].load(Ordering::Relaxed)) as f64 / frames)
+        .collect();
+    let land_ms = |i: usize| land[i] / 1000.0;
+    use crate::land::stat as ls;
+    let rb_land = [
+        land_ms(ls::GATHER),
+        land_ms(ls::SCAN_BESIDE) + land_ms(ls::SCAN),
+        land_ms(ls::CARD),
+        land_ms(ls::CARD_ALL),
+        land_ms(ls::BACK),
+        land_ms(ls::LOCK),
+        land_ms(ls::NOTES),
+        land_ms(ls::DONE),
+        land_ms(ls::READ_BACKS) + land_ms(ls::TOLD),
+        land_ms(ls::REST),
+    ];
+    let (rb_jobs, rb_pieces, rb_new_mb) = (land[ls::JOBS], land[ls::PIECES], land[ls::NEW_PAGES] * 4096.0 / MIB as f64);
+    let [win_ro_full, win_grown_written, win_ro_bytes] = crate::shadow::GROW_RO.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let buf_idle = crate::shadow::BUFFER_LET_GO.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let rt = crate::resource::RT_RECLAIMED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let refresh_apart = crate::host::REFRESH_APART.load(Ordering::Relaxed);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -423,7 +462,9 @@ pub(crate) fn record(w: FrameWindow) {
          {:.2},{},{:.2},{},{},{},{},{},\
          {:.2},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
-         {:.2},{:.1},{},{},{},{},{:.1},{},{},{},{}",
+         {:.2},{:.1},{},{},{},{},{:.1},{},{},{},{},\
+         {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.2},\
+         {},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -612,6 +653,27 @@ pub(crate) fn record(w: FrameWindow) {
         null_default,
         default_given,
         from_base_other,
+        rb_land[0],
+        rb_land[1],
+        rb_land[2],
+        rb_land[3],
+        rb_land[4],
+        rb_land[5],
+        rb_land[6],
+        rb_land[7],
+        rb_land[8],
+        rb_land[9],
+        rb_jobs,
+        rb_pieces,
+        rb_new_mb,
+        win_ro_full,
+        win_grown_written,
+        win_ro_bytes / MIB,
+        buf_idle[0],
+        buf_idle[2] / MIB,
+        rt[0],
+        rt[1] / MIB,
+        refresh_apart,
     );
     let _ = state.writer.flush();
 }
@@ -662,5 +724,11 @@ mod tests {
         assert_eq!(names[194], "b_rust_live_mb");
         assert_eq!(names[198], "b_heap_compact_ms");
         assert_eq!(names[202], "b_from_base_other");
+        assert_eq!(names[203], "b_rb_land_gather_ms");
+        assert_eq!(names[215], "b_rb_land_new_mb");
+        assert_eq!(names[216], "b_win_ro_full");
+        assert_eq!(names[219], "b_buf_idle_let_go");
+        assert_eq!(names[221], "b_rt_reclaimed");
+        assert_eq!(names[223], "b_refresh_apart");
     }
 }
