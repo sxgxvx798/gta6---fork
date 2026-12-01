@@ -3610,6 +3610,9 @@ pub(crate) fn let_go_idle() {
     // many of the textures it let go come back within 10 s ([`card_backoff_weighed`]), and goes
     // only as far as what textures idle a while can give ([`cap_card_rule`], below).
     let capped = sweep_capped();
+    // B.18 (`VICTORY_SWEEP_PRESSURE=1`, [`sweep_pressure_on`]): the sweep's own pressure, from the
+    // card's real use and the pool's blocks; off: false, and all below as before.
+    let pressure = flush == 0 && sweep_pressure(memory);
     let card_pressured = flush == 0 && (card_rule.1 != u64::MAX || card_rule.0 < 60_000);
     let paused = capped && card_pressured && {
         let mut b = CARD_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
@@ -3641,13 +3644,28 @@ pub(crate) fn let_go_idle() {
         }
         paused
     };
+    // B.18: no pause under pressure (counted apart).
+    let paused = if paused && pressure {
+        PRESSURE[P_UNPAUSED].fetch_add(1, Relaxed);
+        false
+    } else {
+        paused
+    };
     if paused {
         CAPPED[C_PAUSED].fetch_add(1, Relaxed);
     }
     // Paused: as if the card had room (the PC's rule, if any, decides).
-    let policy_rule = if paused { (600_000, u64::MAX) } else { card_rule };
+    // B.18: under pressure the rule idles no longer than the pressure's time and takes a step a
+    // look ([`pressure_rule`]); a rule without an aim (the pool alone over its cap) takes one.
+    let policy_rule = if paused {
+        (600_000, u64::MAX)
+    } else if pressure {
+        pressure_rule(card_rule, pressure_idle_ms(), pressure_step_bytes())
+    } else {
+        card_rule
+    };
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, policy_rule);
-    let by_card = card_pressured && !paused && !unmapped_only;
+    let by_card = (card_pressured || pressure) && !paused && !unmapped_only;
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
     let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
@@ -3661,6 +3679,8 @@ pub(crate) fn let_go_idle() {
         }
         None => (idle_ms, most),
     };
+    // B.18: a step a look under pressure, the soft budget's too.
+    let most = if pressure { most.min(pressure_step_bytes()) } else { most };
     // B.10: the card rule's short idle times have a floor (`VICTORY_SWEEP_IDLE_FLOOR_MS`); a
     // flush is not held to it, nor the PC's rule (title memory no longer mapped: nothing
     // draws it again).
@@ -3746,7 +3766,9 @@ pub(crate) fn let_go_idle() {
     // lately are passed by, and the bytes of those no use asked for in [`capped_protect_ms`] are
     // what it may count on.
     let capped_card = capped && by_card && most != u64::MAX;
-    let protect_ms = capped_protect_ms();
+    // B.18: under pressure copies idle [`pressure_idle_ms`] count and go, not only those idle
+    // [`capped_protect_ms`].
+    let protect_ms = if pressure { capped_protect_ms().min(pressure_idle_ms()) } else { capped_protect_ms() };
     let mut cold_bytes = 0u64;
     if most != u64::MAX {
         if full_scan {
@@ -3825,6 +3847,11 @@ pub(crate) fn let_go_idle() {
     } else {
         (idle_ms, most)
     };
+    // B.18 (`VICTORY_SWEEP_PRESSURE_SPARSE=1`): under pressure, the copies in the pool's emptiest
+    // blocks first, so that blocks empty and go back to the card.
+    if pressure && sparse_first() && !by_age.is_empty() {
+        sparse_first_sort(&mut by_age);
+    }
     let held_grace = held_grace_ms();
     // Without one, a bounded slice of textures at each look (`VICTORY_TEXTURE_SWEEP=whole`: all).
     let part = if most != u64::MAX {
@@ -3912,8 +3939,20 @@ pub(crate) fn let_go_idle() {
                 && !unmapped_only
                 && kept_small(made.as_ref().map(|(host, _)| host.bytes), keep_small_bytes())
             {
-                SMALL_KEPT.fetch_add(1, Relaxed);
-                false
+                // B.18: under pressure a small copy unused for its time to live goes too.
+                if !pressure
+                    || small_stays(
+                        pressure,
+                        small_ttl_ms(),
+                        crate::host::long_ago(r.host.used.load(Relaxed), small_ttl_ms(), IDLE_FRAMES),
+                    )
+                {
+                    SMALL_KEPT.fetch_add(1, Relaxed);
+                    false
+                } else {
+                    PRESSURE[P_SMALL_TTL].fetch_add(1, Relaxed);
+                    true
+                }
             } else {
                 idle
             };
@@ -3960,6 +3999,10 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             SWEEP_GONE[0].fetch_add(1, Relaxed);
             SWEEP_GONE[1].fetch_add(host.bytes, Relaxed);
+            if pressure {
+                PRESSURE[P_LET_GO].fetch_add(1, Relaxed);
+                PRESSURE[P_LET_GO_BYTES].fetch_add(host.bytes, Relaxed);
+            }
             if by_card {
                 r.host.card_swept.store(crate::host::moment().max(1), Relaxed);
                 CAPPED[C_LET_GO].fetch_add(1, Relaxed);
@@ -4475,6 +4518,251 @@ pub(crate) fn texture_named(this: This) {
 #[cfg(windows)]
 pub(crate) fn held_noting() -> bool {
     held_grace_ms() != 0
+}
+
+// RTX 5060 low-memory fork, B.18: the idle sweep under pressure (`VICTORY_SWEEP_PRESSURE=1`).
+
+/// `VICTORY_SWEEP_PRESSURE=1` (B.18; off unless set): the idle sweep's own pressure state, from
+/// the card's real use and the texture pool's blocks ([`sweep_pressure_next`]). Under pressure:
+/// - the capped card rule (`VICTORY_SWEEP_CAPPED`) neither pauses nor holds to copies idle
+///   [`capped_protect_ms`] (30 s): copies idle [`pressure_idle_ms`] (12 s) count and go, the
+///   longest idle first;
+/// - small copies (`VICTORY_SWEEP_KEEP_SMALL_KB`) are kept only while used within
+///   [`small_ttl_ms`] (60 s): an old small copy is a copy like any other;
+/// - when the card's rule has no aim (the pool alone is over its cap) the rule takes one: copies
+///   idle [`pressure_idle_ms`], at most [`pressure_step_bytes`] a look;
+/// - a look lets go of at most [`pressure_step_bytes`] (128 MB), a step at a time;
+/// - with `VICTORY_SWEEP_PRESSURE_SPARSE=1`, of the copies idle alike those in the pool's emptiest
+///   blocks go first ([`sparse_first_order`]): a block empties and is given back to the card.
+///
+/// What is kept as before: copies held by a list or a slot (`strong_count`, `references`), held
+/// lately (`VICTORY_SWEEP_HELD_GRACE_S`), back from the card's rule lately ([`card_protected`]),
+/// made again after a sweep within `VICTORY_RETURNED_IDLE_MS`, written by the host, and those
+/// idle less than the rule's floor (`VICTORY_SWEEP_IDLE_FLOOR_MS`).
+///
+/// Why (B.17 run 20261201-173258, 11.1 min): the pool's blocks went to 3,328 MB with 171 MB free
+/// and stayed there; the card at 6,985 of 6,998 MB (max 7,139), 3,297 Streamline warnings; the
+/// sweep let go 1,093 copies (248 MB) in all, the card's rule 207, while it found its aim out of
+/// reach 1,910 times (only copies idle 30 s), passed small ones by 3.09 million times and held ones
+/// 132,234 times. With no room the queue held new textures back (15,782 "no room", 7.97 million
+/// small copies refused past 97 %): 99.2 % of the 10.2 million stand-ins were slots waiting
+/// (6.01 M), dynamic slots without a view (3.53 M) and views not made (0.59 M). White.
+#[cfg(windows)]
+fn sweep_pressure_on() -> bool {
+    crate::asked_for!("VICTORY_SWEEP_PRESSURE")
+}
+
+/// The pressure line's guard below the card's budget (`VICTORY_SWEEP_PRESSURE_GUARD_MB`, 384; 64
+/// to 2048), bytes.
+#[cfg(windows)]
+fn pressure_guard_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_PRESSURE_GUARD_MB", 384, 64, 2048) << 20)
+}
+
+/// The texture pool's cap (`VICTORY_SWEEP_PRESSURE_POOL_MB`, 2560; 512 to 16384), bytes: over it
+/// with less than [`pressure_pool_free_bytes`] free in its blocks is pressure too.
+#[cfg(windows)]
+fn pressure_pool_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_PRESSURE_POOL_MB", 2560, 512, 16384) << 20)
+}
+
+/// The free bytes the pool's blocks should hold (`VICTORY_SWEEP_PRESSURE_POOL_FREE_MB`, 400; 0 to
+/// 4096), bytes.
+#[cfg(windows)]
+fn pressure_pool_free_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_PRESSURE_POOL_FREE_MB", 400, 0, 4096) << 20)
+}
+
+/// How long a copy must have gone unused to go under pressure (`VICTORY_SWEEP_PRESSURE_IDLE_S`,
+/// 12; 4 to 600), ms. Never more than [`capped_protect_ms`]; the rule's floor
+/// (`VICTORY_SWEEP_IDLE_FLOOR_MS`) and the held grace still stand.
+#[cfg(windows)]
+fn pressure_idle_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_PRESSURE_IDLE_S", 12, 4, 600) * 1000)
+}
+
+/// The most a look lets go under pressure (`VICTORY_SWEEP_PRESSURE_STEP_MB`, 128; 16 to 1024),
+/// bytes.
+#[cfg(windows)]
+fn pressure_step_bytes() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| capped_env("VICTORY_SWEEP_PRESSURE_STEP_MB", 128, 16, 1024) << 20)
+}
+
+/// How long a small copy (`VICTORY_SWEEP_KEEP_SMALL_KB`) stays without a use under pressure
+/// (`VICTORY_SWEEP_SMALL_TTL_S`, 60; 0: for ever, as in B.14-B.17; up to 3600), ms.
+#[cfg(windows)]
+fn small_ttl_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_SMALL_TTL_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(60, |s| s.min(3600)) * 1000
+    })
+}
+
+/// `VICTORY_SWEEP_PRESSURE_SPARSE=1` (B.18, with [`sweep_pressure_on`]; off unless set): under
+/// pressure, of the copies the sweep may let go, those in the pool's emptiest blocks first.
+#[cfg(windows)]
+fn sparse_first() -> bool {
+    crate::asked_for!("VICTORY_SWEEP_PRESSURE_SPARSE")
+}
+
+/// The card's and the pool's numbers [`sweep_pressure_next`] weighs, bytes.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct PressureIn {
+    budget: u64,
+    used: u64,
+    pool: u64,
+    pool_free: u64,
+    guard: u64,
+    pool_cap: u64,
+    want_free: u64,
+}
+
+/// Between entering and leaving pressure: this much under each line, bytes (no flapping).
+#[cfg(any(windows, test))]
+const PRESSURE_GAP: u64 = 128 << 20;
+
+/// Whether the sweep is under pressure after this look (`on`: it was after the last). It enters
+/// when the card's use passes its budget less the guard, or the pool's blocks pass their cap with
+/// less than `want_free` free in them; it leaves once the card is [`PRESSURE_GAP`] under that line
+/// and the pool under its cap (or [`PRESSURE_GAP`] past `want_free` free). On an RTX 5060 8 GB
+/// (budget 6,998 MB): in above 6,614 MB, out at 6,486 MB.
+#[cfg(any(windows, test))]
+fn sweep_pressure_next(on: bool, p: PressureIn) -> bool {
+    let line = p.budget.saturating_sub(p.guard);
+    let pool_over = |gap: u64| p.pool > p.pool_cap && p.pool_free < p.want_free.saturating_add(gap);
+    if on {
+        p.used.saturating_add(PRESSURE_GAP) > line || pool_over(PRESSURE_GAP)
+    } else {
+        p.used > line || pool_over(0)
+    }
+}
+
+/// The card's rule `(idle_ms, most)` under pressure: no longer idle than `idle_ms`, at most
+/// `step` a look (a rule without an aim takes `step`).
+#[cfg(any(windows, test))]
+fn pressure_rule((idle, most): (u64, u64), idle_ms: u64, step: u64) -> (u64, u64) {
+    (idle.min(idle_ms), most.min(step))
+}
+
+/// Whether a small copy stays ([`kept_small`] said it is small): always without pressure or
+/// without a time to live; under pressure only while used within it (`past_ttl`: not).
+#[cfg(any(windows, test))]
+fn small_stays(pressure: bool, ttl_ms: u64, past_ttl: bool) -> bool {
+    !(pressure && ttl_ms > 0 && past_ttl)
+}
+
+/// [`sparse_first`]: `by_age` (use stamp, address), the longest idle first, with the quarter of
+/// its block's fullness of each of the first `head` (0 to 3, `None`: not pooled, as full), ordered
+/// by that quarter, then by age; the rest as it was.
+#[cfg(any(windows, test))]
+fn sparse_first_order(by_age: &mut [(u64, usize)], quarters: &[Option<u8>]) {
+    let n = quarters.len().min(by_age.len());
+    let mut head: Vec<(u8, (u64, usize))> = by_age[..n].iter().zip(quarters).map(|(&e, q)| (q.unwrap_or(4), e)).collect();
+    head.sort_by_key(|&(q, (used, _))| (q, used));
+    for (slot, (_, e)) in by_age[..n].iter_mut().zip(head) {
+        *slot = e;
+    }
+}
+
+/// The copies a sweep orders by their blocks ([`sparse_first_order`]), at most.
+#[cfg(windows)]
+const SPARSE_HEAD: usize = 1024;
+
+/// B.18 since the start ([`sweep_pressure_on`]): looks under pressure, times it began, looks the
+/// capped rule would have paused, copies let go under pressure and their bytes, small copies let go
+/// past their time to live, copies ordered first as lying in a block under half full
+/// ([`sparse_first_sort`]), and whether it is on now.
+#[cfg(windows)]
+pub(crate) static PRESSURE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+#[cfg(windows)]
+pub(crate) const P_LOOKS: usize = 0;
+#[cfg(windows)]
+pub(crate) const P_ENTERS: usize = 1;
+#[cfg(windows)]
+pub(crate) const P_UNPAUSED: usize = 2;
+#[cfg(windows)]
+pub(crate) const P_LET_GO: usize = 3;
+#[cfg(windows)]
+pub(crate) const P_LET_GO_BYTES: usize = 4;
+#[cfg(windows)]
+pub(crate) const P_SMALL_TTL: usize = 5;
+#[cfg(windows)]
+pub(crate) const P_SPARSE: usize = 6;
+#[cfg(windows)]
+pub(crate) const P_ON: usize = 7;
+
+/// [`sweep_pressure_next`] at a sweep, kept from look to look; false without the switch, at a
+/// flush, or without the card's numbers.
+#[cfg(windows)]
+fn sweep_pressure(memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !sweep_pressure_on() {
+        return false;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    let was = ON.load(Relaxed);
+    let now = sweep_pressure_next(
+        was,
+        PressureIn {
+            budget,
+            used,
+            pool: crate::pool::memory()[0] << 20,
+            pool_free: crate::pool::texture_room(),
+            guard: pressure_guard_bytes(),
+            pool_cap: pressure_pool_bytes(),
+            want_free: pressure_pool_free_bytes(),
+        },
+    );
+    ON.store(now, Relaxed);
+    PRESSURE[P_ON].store(u64::from(now), Relaxed);
+    if now {
+        PRESSURE[P_LOOKS].fetch_add(1, Relaxed);
+        if !was {
+            PRESSURE[P_ENTERS].fetch_add(1, Relaxed);
+            let n = PRESSURE[P_ENTERS].load(Relaxed);
+            if n.is_power_of_two() {
+                tracing::info!(
+                    used_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    pool_mb = crate::pool::memory()[0],
+                    times = n,
+                    "the texture sweep is under pressure: idle copies go sooner, small ones past their time too (VICTORY_SWEEP_PRESSURE)"
+                );
+            }
+        }
+    }
+    now
+}
+
+/// [`sparse_first`]: the fullness quarter of the block each of the first [`SPARSE_HEAD`] of
+/// `by_age` lies in, and the order by it ([`sparse_first_order`]); a copy whose lock is busy
+/// counts as full.
+#[cfg(windows)]
+fn sparse_first_sort(by_age: &mut [(u64, usize)]) {
+    let fills = crate::pool::block_fills();
+    let quarters: Vec<Option<u8>> = by_age
+        .iter()
+        .take(SPARSE_HEAD)
+        .map(|&(_, at)| {
+            // SAFETY: as in `let_go_idle` (the caller holds the table).
+            let r = unsafe { &*(at as *const Resource) };
+            let made = r.host.made.try_lock().ok()?;
+            let (host, _) = made.as_ref()?;
+            crate::pool::fill_quarter(&host.texture, &fills)
+        })
+        .collect();
+    let sparse = quarters.iter().filter(|q| q.is_some_and(|q| q < 2)).count();
+    PRESSURE[P_SPARSE].fetch_add(sparse as u64, std::sync::atomic::Ordering::Relaxed);
+    sparse_first_order(by_age, &quarters);
 }
 
 /// Since the start: host copies of textures the idle sweep's main pass ([`let_go_idle`]: the
@@ -10189,6 +10477,70 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(sweep_idle_ms(600_000, true, 20_000, false), 600_000);
         // A flush takes them as before.
         assert_eq!(sweep_idle_ms(1_000, true, 20_000, true), 1_000);
+    }
+
+    /// B.18 (`VICTORY_SWEEP_PRESSURE`): in above the budget less the guard or with the pool over
+    /// its cap and short of free room; out only a gap under both.
+    #[test]
+    fn sweep_pressure_enters_and_leaves_with_a_gap() {
+        use super::{PRESSURE_GAP, PressureIn, sweep_pressure_next};
+        const MB: u64 = 1 << 20;
+        let p = |used: u64, pool: u64, pool_free: u64| PressureIn {
+            budget: 6_998 * MB,
+            used: used * MB,
+            pool: pool * MB,
+            pool_free: pool_free * MB,
+            guard: 384 * MB,
+            pool_cap: 2_560 * MB,
+            want_free: 400 * MB,
+        };
+        // B.17's run: 6,985 of 6,998 MB, pool 3,328 MB with 171 MB free.
+        assert!(sweep_pressure_next(false, p(6_985, 3_328, 171)));
+        // The line is 6,614 MB.
+        assert!(!sweep_pressure_next(false, p(6_614, 2_000, 100)));
+        assert!(sweep_pressure_next(false, p(6_615, 2_000, 100)));
+        // Once in, out only under 6,486 MB.
+        assert!(sweep_pressure_next(true, p(6_500, 2_000, 100)));
+        assert!(!sweep_pressure_next(true, p(6_486, 2_000, 100)));
+        // The pool: over its cap with less than 400 MB free; out with 528 MB free or under the cap.
+        assert!(sweep_pressure_next(false, p(5_000, 2_624, 399)));
+        assert!(!sweep_pressure_next(false, p(5_000, 2_624, 400)));
+        assert!(!sweep_pressure_next(false, p(5_000, 2_560, 0)));
+        assert!(sweep_pressure_next(true, p(5_000, 2_624, 500)));
+        assert!(!sweep_pressure_next(true, p(5_000, 2_624, 528)));
+        assert!(!sweep_pressure_next(true, p(5_000, 2_560, 0)));
+        assert_eq!(PRESSURE_GAP, 128 * MB);
+    }
+
+    /// B.18: the rule under pressure idles no longer than the pressure's time and goes a step a
+    /// look; a small copy stays unless pressure and its time to live say otherwise.
+    #[test]
+    fn pressure_rule_and_small_time_to_live() {
+        use super::{pressure_rule, small_stays};
+        const MB: u64 = 1 << 20;
+        assert_eq!(pressure_rule((600_000, u64::MAX), 12_000, 128 * MB), (12_000, 128 * MB));
+        assert_eq!(pressure_rule((1_500, 900 * MB), 12_000, 128 * MB), (1_500, 128 * MB));
+        assert_eq!(pressure_rule((5_000, 64 * MB), 12_000, 128 * MB), (5_000, 64 * MB));
+        assert!(small_stays(false, 60_000, true));
+        assert!(small_stays(true, 60_000, false));
+        assert!(!small_stays(true, 60_000, true));
+        assert!(small_stays(true, 0, true));
+    }
+
+    /// B.18 (`VICTORY_SWEEP_PRESSURE_SPARSE`): the head by block fullness, then age; unpooled as
+    /// full; the tail untouched.
+    #[test]
+    fn sparse_first_orders_the_head_by_block_then_age() {
+        use super::sparse_first_order;
+        let mut by_age = vec![(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)];
+        sparse_first_order(&mut by_age, &[Some(3), None, Some(0), Some(0)]);
+        assert_eq!(by_age, vec![(3, 30), (4, 40), (1, 10), (2, 20), (5, 50)]);
+        let mut by_age = vec![(1, 10), (2, 20)];
+        sparse_first_order(&mut by_age, &[Some(1), Some(1), Some(0)]);
+        assert_eq!(by_age, vec![(1, 10), (2, 20)]);
+        let mut empty: Vec<(u64, usize)> = Vec::new();
+        sparse_first_order(&mut empty, &[]);
+        assert!(empty.is_empty());
     }
 
     #[test]

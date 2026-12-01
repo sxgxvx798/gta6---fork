@@ -1756,6 +1756,29 @@ fn texture_pass_aside() -> bool {
     crate::asked_for!("VICTORY_TEXTURE_PASS_ASIDE")
 }
 
+/// `VICTORY_TEXTURE_PASS_ASIDE_SPAN=1` (RTX 5060 low-memory fork, B.18; off: as in B.14-B.17), with
+/// `VICTORY_TEXTURE_PASS_ASIDE=1`: the sorting on the thread for it no longer spends the frame's
+/// time of the pass (`VICTORY_TEXSPK_PASS_MS`), and the walk into the list does not do again what
+/// the sorting did for the frame (the slots due for room, the textures made small, the remapped
+/// ones, the views remade and flipped): it walks the slots the sorting left, within the frame's
+/// time as before.
+///
+/// Why (B.17 run 20261201-173258): the launcher's `VICTORY_TEXSPK_PASS_MS=8` is the frame's for
+/// all its runs of the pass, and the sorting aside counted in it (12.1 ms a frame median,
+/// `b_texpass_aside_ms`). The walk into the list then found the frame's time spent before its first
+/// slot: it stopped at its time 8,402 times (12.6 a second, about once a frame) with no byte to its
+/// name (`b_texpass_stop_bytes` 0), 635,643 slots left over the run, `tex_mb` 6 a frame. The slots
+/// the sorting found due waited from frame to frame: white. And the walk into the list still did
+/// the frame's preparation once more (12.3 ms a frame on the recording thread, `b_texpass_ms`).
+fn texture_pass_aside_span() -> bool {
+    crate::asked_for!("VICTORY_TEXTURE_PASS_ASIDE_SPAN")
+}
+
+/// B.18: walks into the list that stopped at their time before their first slot, since the
+/// start (the frame's time was spent before them); walks into the list that left the frame's
+/// preparation to the sorting ([`texture_pass_aside_span`]).
+pub(crate) static TEXTURE_PASS_LEFT_STOPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn pass_time_add(to: &[AtomicU64; 3], us: u64) {
     to[0].fetch_add(us, Ordering::Relaxed);
     to[1].fetch_add(1, Ordering::Relaxed);
@@ -4406,6 +4429,14 @@ impl State {
         walk: Walk<'_>,
     ) -> bool {
         let aside = !matches!(walk, Walk::Inline);
+        // B.18 (`VICTORY_TEXTURE_PASS_ASIDE_SPAN=1`): the sorting spends none of the frame's time
+        // of the pass; the walk into the list leaves the frame's preparation to it.
+        let aside_span = aside && texture_pass_aside_span();
+        let sorting = matches!(walk, Walk::Sort(_));
+        let left_quick = aside_span && matches!(walk, Walk::Left(_));
+        if left_quick {
+            TEXTURE_PASS_LEFT_STOPS[1].fetch_add(1, Ordering::Relaxed);
+        }
         let (mut sorted_out, left_in) = match walk {
             Walk::Inline => (None, None),
             Walk::Sort(out) => (Some(out), None),
@@ -4501,42 +4532,44 @@ impl State {
                 return false;
             }
         }
-        before(0, || {
-            // Room again: the slots held back while the card was full are
-            // due now (`full_card_pass`).
+        if !left_quick {
+            before(0, || {
+                // Room again: the slots held back while the card was full are
+                // due now (`full_card_pass`).
+                if room {
+                    host.texture_slots_room(frame);
+                    // And the textures made small for want of room get their
+                    // levels, a part each pass (their copies are made at the
+                    // next pass; the queue asks for room every 32 MiB).
+                    crate::resource::grow_small(GROW_PER_PASS);
+                } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
+                    // No room on the card, but blocks of the texture pool that
+                    // are already the card's stand partly free (run lt6: 1.5 GB
+                    // of 4.5 GB, for minutes): copies grown there take no more
+                    // of it, and the small ones they replace go back there.
+                    crate::resource::grow_small(free.min(GROW_PER_PASS));
+                }
+                // Slots whose texture's memory the runtime mapped, unmapped or
+                // wrote since the last pass are due again.
+                host.texture_slots_remapped(frame);
+                if baking {
+                    host.texture_slots_bake_written(frame);
+                }
+                host.texture_slots_short(frame);
+            });
+            before(1, || {
+                // The slots of textures whose first level with memory (levels
+                // on demand), or whose host copy for one with more levels,
+                // changed since the last pass are made again from it; those
+                // whose new view's upload has run are made from that.
+                host.texture_views_remade();
+                host.texture_slots_flip();
+            });
+            // And with room, the textures whose upload left a held level
+            // without the card's memory are uploaded again.
             if room {
-                host.texture_slots_room(frame);
-                // And the textures made small for want of room get their
-                // levels, a part each pass (their copies are made at the
-                // next pass; the queue asks for room every 32 MiB).
-                crate::resource::grow_small(GROW_PER_PASS);
-            } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
-                // No room on the card, but blocks of the texture pool that
-                // are already the card's stand partly free (run lt6: 1.5 GB
-                // of 4.5 GB, for minutes): copies grown there take no more
-                // of it, and the small ones they replace go back there.
-                crate::resource::grow_small(free.min(GROW_PER_PASS));
+                before(0, || host.texture_slots_waiting(frame));
             }
-            // Slots whose texture's memory the runtime mapped, unmapped or
-            // wrote since the last pass are due again.
-            host.texture_slots_remapped(frame);
-            if baking {
-                host.texture_slots_bake_written(frame);
-            }
-            host.texture_slots_short(frame);
-        });
-        before(1, || {
-            // The slots of textures whose first level with memory (levels
-            // on demand), or whose host copy for one with more levels,
-            // changed since the last pass are made again from it; those
-            // whose new view's upload has run are made from that.
-            host.texture_views_remade();
-            host.texture_slots_flip();
-        });
-        // And with room, the textures whose upload left a held level
-        // without the card's memory are uploaded again.
-        if room {
-            before(0, || host.texture_slots_waiting(frame));
         }
         // (And what the queue knew of each, `known`: see `Tells`.)
         // B.14 (`VICTORY_TEXTURE_PASS_ASIDE`): the walk into the list takes what the sorting left
@@ -4675,6 +4708,9 @@ impl State {
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 TEXTURE_PASS_STOPS[usize::from(!at_time)].fetch_add(1, Ordering::Relaxed);
+                if at_time && pos == 0 && left_walk {
+                    TEXTURE_PASS_LEFT_STOPS[0].fetch_add(1, Ordering::Relaxed);
+                }
                 served = false;
                 break;
             }
@@ -5263,7 +5299,7 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
-        if frame_pass && texspk_pass_ms().is_some() {
+        if frame_pass && texspk_pass_ms().is_some() && !(sorting && aside_span) {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served

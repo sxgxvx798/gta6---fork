@@ -692,6 +692,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             ),
         ),
         _ => {
+            NEUTRAL_NULL_KIND[null_kind(view)].fetch_add(1, Ordering::Relaxed);
             null_for(view, at);
             return None;
         }
@@ -702,14 +703,32 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         View::Placed(false, _, desc) => desc[0],
         _ => 0,
     };
-    let clear = kind == Neutral::Flat && neutral_clear() && format_has_alpha(format);
-    let texture = if clear { neutral_clear_of().or_else(|| neutral_of(kind)) } else { neutral_of(kind) };
+    // B.18 (`VICTORY_NEUTRAL_CLEAR_MASKS`): more formats with an alpha channel (1), and masks of
+    // one channel all zero (2).
+    let masks = if kind == Neutral::Flat && neutral_clear() { neutral_clear_masks() } else { 0 };
+    let more = masks >= 1 && !format_has_alpha(format) && format_has_alpha_more(format);
+    let zero = masks >= 2 && format_is_mask(format);
+    let clear = kind == Neutral::Flat && neutral_clear() && (format_has_alpha(format) || more);
+    let texture = if zero {
+        neutral_zero_of().or_else(|| neutral_of(kind))
+    } else if clear {
+        neutral_clear_of().or_else(|| neutral_of(kind))
+    } else {
+        neutral_of(kind)
+    };
     let (Some(texture), Some(host)) = (texture, host()) else {
+        NEUTRAL_NULL_KIND[null_kind(view)].fetch_add(1, Ordering::Relaxed);
         null_for(view, at);
         return None;
     };
     if clear {
         NEUTRAL_CLEARED.fetch_add(1, Ordering::Relaxed);
+    }
+    if more {
+        NEUTRAL_MASKS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    if zero {
+        NEUTRAL_MASKS[1].fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
@@ -812,6 +831,88 @@ mod neutral_why_tests {
             assert!(!format_has_alpha(format), "{format}");
         }
     }
+
+    /// B.18 (`VICTORY_NEUTRAL_CLEAR_MASKS`): BC1, A8 and the 16-bit formats with alpha join;
+    /// R8 and BC4 UNORM are masks; normal maps (BC5), two channels and float stay gray.
+    #[test]
+    fn more_alpha_formats_and_masks() {
+        use super::{format_has_alpha, format_has_alpha_more, format_is_mask};
+        for format in [70, 71, 72, 65, 86, 115] {
+            assert!(format_has_alpha_more(format) && !format_has_alpha(format), "{format}");
+            assert!(!format_is_mask(format), "{format}");
+        }
+        for format in [61, 79, 80] {
+            assert!(format_is_mask(format) && !format_has_alpha_more(format), "{format}");
+        }
+        for format in [83, 84, 49, 10, 2, 81, 63, 0, 28, 98] {
+            assert!(!format_is_mask(format) && !format_has_alpha_more(format), "{format}");
+        }
+    }
+}
+
+/// `VICTORY_NEUTRAL_CLEAR_MASKS` (RTX 5060 low-memory fork, B.18; unset or 0: as in B.14-B.17),
+/// with `VICTORY_NEUTRAL_CLEAR=1`:
+/// - 1: the formats with an alpha channel [`format_has_alpha`] left out join it
+///   ([`format_has_alpha_more`]: BC1 with its one bit of alpha, A8, B5G5R5A1, B4G4R4A4): a cut-out
+///   or a particle in one of those shows nothing while its texture is not there, not a gray quad;
+/// - 2: also masks of one channel (R8 and BC4, unsigned, [`format_is_mask`]) get a stand-in of 0
+///   in every channel: a particle whose opacity is such a mask shows nothing meanwhile, not a
+///   half-opaque square.
+///
+/// Why (B.17 run 20261201-173258): the square particles came back. The stand-in is an RGBA8
+/// texel; a view of one channel reads its red, 0.5 whatever its alpha, so the clear stand-in of
+/// B.14 changes nothing for a mask of R8 or BC4. 2 is not the default: a mask of one channel is
+/// as often an occlusion, a roughness or a height map, black at 0 meanwhile (V4's `NEUTRAL_ALPHA=0`
+/// flickered whole screens), so it is an A/B (`V5B_CLEAR_MASKS=2`).
+fn neutral_clear_masks() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_NEUTRAL_CLEAR_MASKS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// [`neutral_clear_masks`] 1: DXGI formats with an alpha channel [`format_has_alpha`] does not
+/// list: BC1 (typeless, UNORM, sRGB), A8 UNORM, B5G5R5A1 UNORM, B4G4R4A4 UNORM.
+fn format_has_alpha_more(format: u32) -> bool {
+    matches!(format, 70..=72 | 65 | 86 | 115)
+}
+
+/// [`neutral_clear_masks`] 2: masks of one unsigned channel: R8 UNORM, BC4 (typeless, UNORM).
+fn format_is_mask(format: u32) -> bool {
+    matches!(format, 61 | 79 | 80)
+}
+
+/// B.18 since the start: stand-ins given alpha 0 for a format [`format_has_alpha_more`] adds,
+/// and stand-ins of 0 for masks ([`format_is_mask`]).
+pub(crate) static NEUTRAL_MASKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// B.18: slots [`neutral_for`] gave a null view instead of a stand-in, by what the view is: a
+/// buffer's, a texture's, anything else (constant, unordered, unknown). `b_sw_null` (46 million
+/// in B.17's run, 69,000 a second) said where, not of what: a null buffer view reads zeros as
+/// the title's own null would, a null texture view reads black and alpha 0.
+pub(crate) static NEUTRAL_NULL_KIND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`NEUTRAL_NULL_KIND`]'s index for `view`.
+fn null_kind(view: &View) -> usize {
+    match view {
+        View::Shader(r, desc) => {
+            if desc.is_some_and(|d| d[1] == 1) || crate::resource::buffer_bytes(*r as crate::object::This).is_some() {
+                0
+            } else {
+                1
+            }
+        }
+        View::Placed(_, resource, _) => usize::from(resource[0] != 1),
+        _ => 2,
+    }
+}
+
+/// The stand-in of 0 in every channel for masks ([`neutral_clear_masks`] 2), made once.
+fn neutral_zero_of() -> Option<&'static ID3D12Resource> {
+    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEXTURE.get_or_init(|| make_neutral_texel(Neutral::Flat, [0, 0, 0, 0])).as_ref()
 }
 
 /// The gray stand-in of alpha 0 for 2D views ([`neutral_clear`]), made once.

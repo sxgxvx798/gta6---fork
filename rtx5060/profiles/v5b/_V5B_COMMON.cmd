@@ -546,6 +546,62 @@ if defined V5B_BLIND_ONCE set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_TEXTURE_BLI
 if defined V5B_SWEEP_WEAK set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_SWEEP_WEAK=%V5B_SWEEP_WEAK%"
 if defined V5B_L0_EVICT set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_L0_SLOT_EVICT=%V5B_L0_EVICT%"
 if defined V5B_TAKE_BLOCKS set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_TAKE_BLOCKS=%V5B_TAKE_BLOCKS%"
+rem B.18 (EXPERIMENTAL, empty unless V5B_B18 is set before a launcher: STABLE,
+rem B.11-B.17 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B18_VISUAL_REGRESSION_FIX_AND_B17_AUDIT.md.
+rem   V5B_B18=all  the clean set: the fixes, the drops and the B.17 switches
+rem              that helped (below). PLAY_B_EXPERIMENTAL_B18.cmd runs it with
+rem              V5B_B17=none, so B.17's other switches stay off.
+rem     fixes:   SWEEP_PRESSURE=1 (the idle sweep under pressure: card above
+rem              its budget less 384 MB, or the pool's blocks above 2,560 MB
+rem              with under 400 MB free; no pause, copies idle 12 s go, small
+rem              ones too after 60 s unused, 128 MB a look; out at budget less
+rem              512 MB), SWEEP_PRESSURE_SPARSE=1 (copies in the emptiest pool
+rem              blocks first: blocks empty and go back to the card),
+rem              NEUTRAL_CLEAR_MASKS=1 (BC1, A8 and 16-bit alpha formats get
+rem              the alpha-0 stand-in: no gray quads), TEXTURE_PASS_ASIDE_SPAN=1
+rem              (only with TEXTURE_PASS_ASIDE=1: the sorting no longer spends
+rem              the frame's 8 ms of the texture pass).
+rem     drops:   TEXTURE_PASS_ASIDE=0 (B.17: the walk into the list starved,
+rem              8,402 stops with 0 bytes, 635,643 slots left, a frame or two
+rem              late), LEVELS_SMALL_TILES=0 (no tiled textures: 0 MB).
+rem     kept from B.17: TAKE_BLOCKS=1, FLUSH_INLINE_KB=64, POOL_BEST_FIT=1,
+rem              COPY_MIPS_FIX=1. Not kept: TEXTURE_ROWS (0 refreshes by
+rem              rows), TEXTURE_BLIND_ONCE (a texture checked once a frame:
+rem              a change in the same frame seen late), HEAPS_BOTH (0),
+rem              SWEEP_WEAK (0), L0_SLOT_EVICT (0), SLOTS_BESIDE (0).
+rem   V5B_B18=1  fixes and drops only (on whatever V5B_B17 says).
+rem   V5B_B18=2  the sweep's pressure alone (SWEEP_PRESSURE + _SPARSE).
+rem   V5B_B18=none  nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B18_AB (last on
+rem the command line, so these win):
+rem   V5B_PASS_ASIDE=1        the texture pass sorted aside again, with B.18's
+rem                           span fix (TEXTURE_PASS_ASIDE + _ASIDE_SPAN).
+rem   V5B_CLEAR_MASKS=2       also R8/BC4 masks get a stand-in of 0 (particles
+rem                           whose opacity is such a mask: no square; an
+rem                           occlusion or roughness mask is black meanwhile).
+rem   V5B_CLEAR_MASKS=0       B.14's alpha formats only.
+rem   V5B_PRESSURE=0  V5B_PRESSURE_SPARSE=0   the sweep's pressure off again.
+rem   V5B_PRESSURE_GUARD_MB=512   V5B_PRESSURE_POOL_MB=2816
+rem   V5B_PRESSURE_IDLE_S=20      V5B_PRESSURE_STEP_MB=64
+rem   V5B_SMALL_TTL_S=120         other lines for the pressure.
+set "V5B_B18_FIX=--set VICTORY_SWEEP_PRESSURE=1 --set VICTORY_SWEEP_PRESSURE_SPARSE=1 --set VICTORY_NEUTRAL_CLEAR_MASKS=1 --set VICTORY_TEXTURE_PASS_ASIDE_SPAN=1"
+set "V5B_B18_DROP=--set VICTORY_TEXTURE_PASS_ASIDE=0 --set VICTORY_LEVELS_SMALL_TILES=0"
+set "V5B_B18_KEEP17=--set VICTORY_TAKE_BLOCKS=1 --set VICTORY_FLUSH_INLINE_KB=64 --set VICTORY_POOL_BEST_FIT=1 --set VICTORY_COPY_MIPS_FIX=1"
+set "V5B_B18_SET="
+if "%V5B_B18%"=="all" set "V5B_B18_SET=%V5B_B18_KEEP17% %V5B_B18_DROP% %V5B_B18_FIX%"
+if "%V5B_B18%"=="1" set "V5B_B18_SET=%V5B_B18_DROP% %V5B_B18_FIX%"
+if "%V5B_B18%"=="2" set "V5B_B18_SET=--set VICTORY_SWEEP_PRESSURE=1 --set VICTORY_SWEEP_PRESSURE_SPARSE=1"
+set "V5B_B18_AB="
+if defined V5B_PASS_ASIDE set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_TEXTURE_PASS_ASIDE=%V5B_PASS_ASIDE% --set VICTORY_TEXTURE_PASS_ASIDE_SPAN=%V5B_PASS_ASIDE%"
+if defined V5B_CLEAR_MASKS set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_NEUTRAL_CLEAR_MASKS=%V5B_CLEAR_MASKS%"
+if defined V5B_PRESSURE set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE=%V5B_PRESSURE%"
+if defined V5B_PRESSURE_SPARSE set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_SPARSE=%V5B_PRESSURE_SPARSE%"
+if defined V5B_PRESSURE_GUARD_MB set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_GUARD_MB=%V5B_PRESSURE_GUARD_MB%"
+if defined V5B_PRESSURE_POOL_MB set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_POOL_MB=%V5B_PRESSURE_POOL_MB%"
+if defined V5B_PRESSURE_IDLE_S set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_IDLE_S=%V5B_PRESSURE_IDLE_S%"
+if defined V5B_PRESSURE_STEP_MB set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_PRESSURE_STEP_MB=%V5B_PRESSURE_STEP_MB%"
+if defined V5B_SMALL_TTL_S set "V5B_B18_AB=%V5B_B18_AB% --set VICTORY_SWEEP_SMALL_TTL_S=%V5B_SMALL_TTL_S%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

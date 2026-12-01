@@ -119,11 +119,15 @@ b_win_ro_full,b_win_grown_written,b_win_ro_full_mb,b_buf_idle_let_go,b_buf_idle_
 b_refresh_apart,\
 b_rows_refreshes,b_rows_read_mb,b_rows_whole,b_rows_copies,b_rows_left_mb,b_heaps_both_skipped,b_sweep_weak_gone,\
 b_l0_windows,b_l0_mb,b_l0_slots,b_l0_sweeps,b_shared_pressured,b_take_blocks_pages,b_take_blocks_same_mb,\
-b_slots_beside,b_slots_inline,b_blind_once_skipped,b_flush_inline,b_copy_mips_fixed\n";
+b_slots_beside,b_slots_inline,b_blind_once_skipped,b_flush_inline,b_copy_mips_fixed,\
+b_pressure_on,b_pressure_looks,b_pressure_enters,b_pressure_unpaused,b_pressure_let_go,b_pressure_let_go_mb,\
+b_small_ttl_gone,b_pressure_sparse,b_texpass_left_stop_first,b_texpass_left_quick,\
+b_swn_show_later,b_swn_unmake,b_swn_first_upload,b_swn_dynamic,b_swn_new_later,b_swn_waits,b_swn_not_made,\
+b_null_buffer,b_null_texture,b_null_other,b_clear_more,b_clear_masks\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 243;
+const COLUMNS: usize = 265;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -426,6 +430,19 @@ pub(crate) fn record(w: FrameWindow) {
     let blind_once = crate::texture::BLIND_ONCE.load(Ordering::Relaxed);
     let flush_inline = crate::shadow::FLUSH_INLINE.load(Ordering::Relaxed);
     let copy_mips = crate::list::COPY_MIPS_FIXED.load(Ordering::Relaxed);
+    // B.18, all since the start: the idle sweep's pressure (`VICTORY_SWEEP_PRESSURE`: on now,
+    // looks under it, times it began, pauses it overrode, copies let go under it and their MB,
+    // small ones past their time to live, copies ordered first from blocks under half full); the
+    // walks into the list that found the frame's time spent before their first slot, and those
+    // that left the preparation to the sorting (`VICTORY_TEXTURE_PASS_ASIDE_SPAN`); null views
+    // given instead of a stand-in by place (as `b_sw_*`) and by kind of view; stand-ins of alpha 0
+    // for the formats `VICTORY_NEUTRAL_CLEAR_MASKS` adds, and stand-ins of 0 for masks.
+    let pressure = crate::resource::PRESSURE.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let left_stops = crate::draw::TEXTURE_PASS_LEFT_STOPS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let null_kind = crate::descriptor::host::NEUTRAL_NULL_KIND.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let masks = crate::descriptor::host::NEUTRAL_MASKS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let swn: [u64; crate::descriptor::host::why::N] =
+        std::array::from_fn(|i| sw[crate::descriptor::host::why::NULL + i]);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -489,7 +506,8 @@ pub(crate) fn record(w: FrameWindow) {
          {:.2},{:.1},{},{},{},{},{:.1},{},{},{},{},\
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.2},\
          {},{},{},{},{},{},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -718,6 +736,28 @@ pub(crate) fn record(w: FrameWindow) {
         blind_once,
         flush_inline,
         copy_mips,
+        pressure[crate::resource::P_ON],
+        pressure[crate::resource::P_LOOKS],
+        pressure[crate::resource::P_ENTERS],
+        pressure[crate::resource::P_UNPAUSED],
+        pressure[crate::resource::P_LET_GO],
+        pressure[crate::resource::P_LET_GO_BYTES] / MIB,
+        pressure[crate::resource::P_SMALL_TTL],
+        pressure[crate::resource::P_SPARSE],
+        left_stops[0],
+        left_stops[1],
+        swn[0],
+        swn[1],
+        swn[2],
+        swn[3],
+        swn[4],
+        swn[5],
+        swn[6],
+        null_kind[0],
+        null_kind[1],
+        null_kind[2],
+        masks[0],
+        masks[1],
     );
     let _ = state.writer.flush();
 }
@@ -779,5 +819,11 @@ mod tests {
         assert_eq!(names[235], "b_shared_pressured");
         assert_eq!(names[239], "b_slots_inline");
         assert_eq!(names[242], "b_copy_mips_fixed");
+        assert_eq!(names[243], "b_pressure_on");
+        assert_eq!(names[251], "b_texpass_left_stop_first");
+        assert_eq!(names[253], "b_swn_show_later");
+        assert_eq!(names[256], "b_swn_dynamic");
+        assert_eq!(names[260], "b_null_buffer");
+        assert_eq!(names[264], "b_clear_masks");
     }
 }

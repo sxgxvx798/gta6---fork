@@ -777,6 +777,61 @@ pub(crate) fn texture_widest_free() -> u64 {
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
 }
 
+/// RTX 5060 low-memory fork, B.18: the fullness quarter (0 to 3, by the bytes
+/// held) of each block of the two texture pools, by block index, at one moment
+/// (`crate::resource` `VICTORY_SWEEP_PRESSURE_SPARSE`).
+pub(crate) struct BlockFills {
+    textures: Vec<Option<u8>>,
+    small: Vec<Option<u8>>,
+}
+
+/// [`BlockFills`] now, each pool under its lock once.
+pub(crate) fn block_fills() -> BlockFills {
+    let of = |p: &Pool<ID3D12Heap>| {
+        p.blocks.iter().map(|b| b.as_ref().map(|b| fill_quarter_of(b.held, b.size))).collect()
+    };
+    BlockFills { textures: of(&*lock(&TEXTURES)), small: of(&*lock(&SMALL)) }
+}
+
+/// The quarter of `size` that `held` bytes reach: 0 under a quarter, 3 from
+/// three quarters on.
+pub(crate) fn fill_quarter_of(held: u64, size: u64) -> u8 {
+    if size == 0 { 3 } else { (held.saturating_mul(4) / size).min(3) as u8 }
+}
+
+/// The fullness quarter of the block `texture` was cut from, by `fills`;
+/// `None`: not cut from a texture pool's block (or the block was let go
+/// since `fills` was taken).
+pub(crate) fn fill_quarter(texture: &ID3D12Resource, fills: &BlockFills) -> Option<u8> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: `KEY`'s data is set only by `give_back_to`, as an interface
+    // (`SetPrivateDataInterface`): asked with room for a pointer, the host
+    // writes that interface's pointer and adds a reference to it.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
+    if raw.is_null() || size as usize != size_of::<*mut c_void>() {
+        return None;
+    }
+    // SAFETY: the pointer is the `Reclaim` `give_back_to` made (its query
+    // gives itself for IUnknown), alive while the reference just added is;
+    // that reference goes back as `held` drops.
+    let held = unsafe { IUnknown::from_raw(raw) };
+    let (piece, to) = {
+        // SAFETY: as above.
+        let reclaim = unsafe { &*raw.cast::<Reclaim>() };
+        (reclaim.piece, reclaim.to)
+    };
+    drop(held);
+    let blocks = if std::ptr::eq(to, &TEXTURES) {
+        &fills.textures
+    } else if std::ptr::eq(to, &SMALL) {
+        &fills.small
+    } else {
+        return None;
+    };
+    blocks.get(piece.block).copied().flatten()
+}
+
 /// For the memory line and the telemetry CSV: blocks of textures and of
 /// staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
@@ -1511,6 +1566,19 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B.18: a block's fullness in quarters, as `Pool::fullness` counts it.
+    #[test]
+    fn fill_quarters_by_bytes_held() {
+        assert_eq!(fill_quarter_of(0, BLOCK), 0);
+        assert_eq!(fill_quarter_of(BLOCK / 4 - 1, BLOCK), 0);
+        assert_eq!(fill_quarter_of(BLOCK / 4, BLOCK), 1);
+        assert_eq!(fill_quarter_of(BLOCK / 2, BLOCK), 2);
+        assert_eq!(fill_quarter_of(BLOCK * 3 / 4, BLOCK), 3);
+        assert_eq!(fill_quarter_of(BLOCK, BLOCK), 3);
+        assert_eq!(fill_quarter_of(2 * BLOCK, BLOCK), 3);
+        assert_eq!(fill_quarter_of(1, 0), 3);
+    }
 
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]
