@@ -116,11 +116,14 @@ b_heap_compact_ms,b_heap_compact_mb,b_sw_null_default,b_sw_default_given,b_from_
 b_rb_land_gather_ms,b_rb_land_scan_ms,b_rb_land_card_ms,b_rb_land_card_all_ms,b_rb_land_back_ms,b_rb_land_lock_ms,\
 b_rb_land_notes_ms,b_rb_land_done_ms,b_rb_land_readbacks_ms,b_rb_land_rest_ms,b_rb_land_jobs,b_rb_land_pieces,b_rb_land_new_mb,\
 b_win_ro_full,b_win_grown_written,b_win_ro_full_mb,b_buf_idle_let_go,b_buf_idle_ram_mb,b_rt_reclaimed,b_rt_reclaimed_mb,\
-b_refresh_apart\n";
+b_refresh_apart,\
+b_rows_refreshes,b_rows_read_mb,b_rows_whole,b_rows_copies,b_rows_left_mb,b_heaps_both_skipped,b_sweep_weak_gone,\
+b_l0_windows,b_l0_mb,b_l0_slots,b_l0_sweeps,b_shared_pressured,b_take_blocks_pages,b_take_blocks_same_mb,\
+b_slots_beside,b_slots_inline,b_blind_once_skipped,b_flush_inline,b_copy_mips_fixed\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 224;
+const COLUMNS: usize = 243;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -379,7 +382,7 @@ pub(crate) fn record(w: FrameWindow) {
     // (`VICTORY_BUFFER_COPY_IDLE_S`) and their MB of the PC's memory; dead render targets the
     // 5 s reclaim let go and their MB (`VICTORY_RT_RECLAIM_FIX` or not); ranges a submission
     // refreshed apart (`VICTORY_REFRESH_APART`).
-    static LAND_BEFORE: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+    static LAND_BEFORE: [AtomicU64; crate::land::stat::COUNT] = [const { AtomicU64::new(0) }; crate::land::stat::COUNT];
     let land: Vec<f64> = (0..crate::land::stat::COUNT)
         .map(|i| since(&LAND_BEFORE[i], crate::land::TOTALS[i].load(Ordering::Relaxed)) as f64 / frames)
         .collect();
@@ -402,6 +405,27 @@ pub(crate) fn record(w: FrameWindow) {
     let buf_idle = crate::shadow::BUFFER_LET_GO.each_ref().map(|n| n.load(Ordering::Relaxed));
     let rt = crate::resource::RT_RECLAIMED.each_ref().map(|n| n.load(Ordering::Relaxed));
     let refresh_apart = crate::host::REFRESH_APART.load(Ordering::Relaxed);
+    // B.17, all since the start: texture rows (`VICTORY_TEXTURE_ROWS`: refreshes by rows, MB
+    // they read, whole refreshes after a first, copies by rows, MB those copies left out);
+    // draws skipped for a missing heap (`VICTORY_HEAPS_BOTH`); views the weak buffer sweep
+    // found let go (`VICTORY_SWEEP_WEAK`); idle windows whose slots went back to null, their
+    // MB, the slots, sweeps under pressure (`VICTORY_L0_SLOT_EVICT`) and whether shared memory
+    // is pressed now; pages looked at 4 KiB at a time with no landing noted and MB of them
+    // not sent (`VICTORY_TAKE_BLOCKS`); lists' slots given back on `victory-slots` and inline
+    // for want of room there (`VICTORY_SLOTS_BESIDE`).
+    let rows = crate::texture::ROWS_STAT.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let heaps_both = crate::draw::HEAPS_BOTH_SKIPPED.load(Ordering::Relaxed);
+    let sweep_weak_gone = crate::draw::SWEEP_WEAK[0].load(Ordering::Relaxed);
+    let l0 = crate::shadow::SHOWN_LET_GO.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let shared_pressed = u8::from(crate::residency::shared_pressured());
+    let take_blocks = crate::shadow::TAKE_BLOCKS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let beside = crate::descriptor::SLOTS_BESIDE.each_ref().map(|n| n.load(Ordering::Relaxed));
+    // Guarded texture checks passed over (`VICTORY_TEXTURE_BLIND_ONCE`), refresh flushes run
+    // on the submitting thread (`VICTORY_FLUSH_INLINE_KB`), copies between levels of one
+    // texture given their source state (`VICTORY_COPY_MIPS_FIX`).
+    let blind_once = crate::texture::BLIND_ONCE.load(Ordering::Relaxed);
+    let flush_inline = crate::shadow::FLUSH_INLINE.load(Ordering::Relaxed);
+    let copy_mips = crate::list::COPY_MIPS_FIXED.load(Ordering::Relaxed);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -464,7 +488,8 @@ pub(crate) fn record(w: FrameWindow) {
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
          {:.2},{:.1},{},{},{},{},{:.1},{},{},{},{},\
          {:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.2},\
-         {},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},\
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -674,6 +699,25 @@ pub(crate) fn record(w: FrameWindow) {
         rt[0],
         rt[1] / MIB,
         refresh_apart,
+        rows[0],
+        rows[1] / MIB,
+        rows[2],
+        rows[3],
+        rows[4] / MIB,
+        heaps_both,
+        sweep_weak_gone,
+        l0[0],
+        l0[1] / MIB,
+        l0[2],
+        l0[3],
+        shared_pressed,
+        take_blocks[0],
+        take_blocks[1] / MIB,
+        beside[0],
+        beside[1],
+        blind_once,
+        flush_inline,
+        copy_mips,
     );
     let _ = state.writer.flush();
 }
@@ -730,5 +774,10 @@ mod tests {
         assert_eq!(names[219], "b_buf_idle_let_go");
         assert_eq!(names[221], "b_rt_reclaimed");
         assert_eq!(names[223], "b_refresh_apart");
+        assert_eq!(names[224], "b_rows_refreshes");
+        assert_eq!(names[230], "b_sweep_weak_gone");
+        assert_eq!(names[235], "b_shared_pressured");
+        assert_eq!(names[239], "b_slots_inline");
+        assert_eq!(names[242], "b_copy_mips_fixed");
     }
 }

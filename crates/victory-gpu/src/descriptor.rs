@@ -1134,6 +1134,77 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)], retire_re
     }
 }
 
+/// Whether a list's dynamic slots, once its submission has run
+/// ([`crate::draw::State::tables_done`]), are given back on a thread of
+/// their own, `victory-slots`, not on the thread that finished the
+/// submission (`VICTORY_SLOTS_BESIDE=1`, B.17; off by default).
+///
+/// Giving them back takes each host heap's lock of its dynamic slots, which
+/// the recording threads take for every fresh table. Slots are only given
+/// back later, never reused sooner, by the same call as before
+/// ([`release_dynamic_batch`]); where the thread cannot take them (none
+/// made, or its queue of 8 lists' ranges full) they go back inline. A heap
+/// made again at the same address is safe: the ranges carry the heap's id,
+/// and `HostHeap::release_batch` ignores another id.
+///
+/// From aspect 4de7a949c, itself from naixue2233/Yuk1-nvdia-gta6 1e7af4c
+/// (`VICTORY_TABLES_ASYNC`, `release_dynamic_soon`). The source measured
+/// 3.77 -> 2.12 ms a frame of its landing (RTX 3080); aspect's A/B on its
+/// own tree: -0.71 +- 0.70 ms. Not measured here.
+#[cfg(windows)]
+pub(crate) fn slots_beside() -> bool {
+    crate::asked_for!("VICTORY_SLOTS_BESIDE")
+}
+
+/// B.17 `VICTORY_SLOTS_BESIDE`: lists' ranges handed to `victory-slots`,
+/// and lists given back inline because it could not take them.
+pub(crate) static SLOTS_BESIDE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Hands a list's dynamic slots `ranges` to `victory-slots`
+/// ([`slots_beside`]), made at the first call. `Err` with the ranges where
+/// it cannot take them: the caller gives them back itself, as before.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_soon(
+    ranges: Vec<(usize, u64, u32, u32)>,
+    retire_resources: bool,
+) -> Result<(), Vec<(usize, u64, u32, u32)>> {
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    type Batch = (Vec<(usize, u64, u32, u32)>, bool);
+    static QUEUE: std::sync::OnceLock<Option<SyncSender<Batch>>> = std::sync::OnceLock::new();
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let queue = QUEUE.get_or_init(|| {
+        let (send, get) = sync_channel::<Batch>(8);
+        let made = std::thread::Builder::new().name("victory-slots".into()).spawn(move || {
+            while let Ok((ranges, retire)) = get.recv() {
+                release_dynamic_batch(&ranges, retire);
+            }
+        });
+        match made {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for lists' dynamic slots: they go back on the submitting thread (VICTORY_SLOTS_BESIDE)");
+                None
+            }
+        }
+    });
+    let Some(queue) = queue.as_ref() else {
+        return Err(ranges);
+    };
+    match queue.try_send((ranges, retire_resources)) {
+        Ok(()) => {
+            SLOTS_BESIDE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        Err(TrySendError::Full((back, _)) | TrySendError::Disconnected((back, _))) => {
+            SLOTS_BESIDE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(back)
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -2130,6 +2201,66 @@ pub(crate) fn make_waiting() {
             }
         }
     }
+}
+
+/// For `crate::shadow`'s `let_go_shown` (B.17 `VICTORY_L0_SLOT_EVICT`, linko
+/// 6764f394d from VIctory-NVIDIA-Lite): of the host windows of title memory
+/// `raws`, those that only title slots show, none of which a draw's table
+/// showed after frame `cutoff` ([`host::HostHeap::slots_showing`]), with
+/// those slots and whether one of them is picked by index. A window a
+/// dynamic or sampler slot shows is left out.
+#[cfg(windows)]
+pub(crate) fn evictable_window_slots(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)> {
+    let mut found: std::collections::HashMap<usize, (Vec<EvictionSlot>, bool)> = std::collections::HashMap::new();
+    let mut blocked = std::collections::HashSet::new();
+    {
+        // (The heaps stay while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, key, ok, lately, indexed) in host.slots_showing(raws, frame, cutoff) {
+                if lately || (!ok && !indexed) {
+                    blocked.insert(raw);
+                    continue;
+                }
+                let entry = found.entry(raw).or_default();
+                entry.0.push(EvictionSlot { heap: at, heap_id: host.id(), index, indexed, key });
+                entry.1 |= indexed;
+            }
+        }
+    }
+    found.retain(|raw, _| !blocked.contains(raw));
+    found
+}
+
+/// Puts the slots [`evictable_window_slots`] found showing host window `raw`
+/// back to null ([`host::HostHeap::buffer_slot_evicted`]). How many were; a
+/// slot busy or changed since stays as it is.
+#[cfg(windows)]
+pub(crate) fn evict_window_slots(raw: usize, slots: &[EvictionSlot]) -> u64 {
+    let mut n = 0;
+    for slot in slots {
+        // (The heap stays while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(slot.heap as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && host.buffer_slot_evicted(slot, raw) == Some(true)
+        {
+            n += 1;
+        }
+    }
+    n
 }
 
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by

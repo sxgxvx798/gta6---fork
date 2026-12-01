@@ -3144,11 +3144,59 @@ pub(crate) fn nothing_new_all<'a>(spans: impl Iterator<Item = (&'a Shadow, usize
 /// Shares `workers.queue` directly (1 lock on entry, 0 locks on exit for
 /// non-last helpers, 0 heap allocations). Falls back inline if nested.
 pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    wide_each_scoped_with(len, grain, usize::MAX, f);
+}
+
+/// How many helpers a flush of `bytes` wakes (`VICTORY_FLUSH_INLINE_KB=<n>`,
+/// B.17, from turing 4f7b86b79): none under `threshold` bytes (the flush
+/// runs on the calling thread), else one a MiB, at most `max`. A
+/// `threshold` of 0 is off: `max`, as before.
+///
+/// Why: a flush of a few KiB took longer to wake and wait for the helpers
+/// (up to six, on a CPU with no idle core) than to do.
+pub(crate) fn helpers_for(bytes: usize, threshold: usize, max: usize) -> usize {
+    if threshold == 0 {
+        return max;
+    }
+    if bytes < threshold {
+        return 0;
+    }
+    bytes.div_ceil(1 << 20).min(max)
+}
+
+/// [`helpers_for`] with the threshold of `VICTORY_FLUSH_INLINE_KB` (read
+/// once; unset or 0 is off: `usize::MAX`, every helper, as before).
+pub(crate) fn flush_helpers(bytes: impl FnOnce() -> usize) -> usize {
+    static KB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let kb = *KB.get_or_init(|| {
+        let kb = std::env::var("VICTORY_FLUSH_INLINE_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0usize);
+        if kb > 0 {
+            tracing::info!(kb, "flushes of fewer KiB run on the calling thread (VICTORY_FLUSH_INLINE_KB)");
+        }
+        kb
+    });
+    if kb == 0 {
+        return usize::MAX;
+    }
+    let helpers = helpers_for(bytes(), kb.saturating_mul(1024), wide_threads());
+    if helpers == 0 {
+        FLUSH_INLINE.fetch_add(1, Ordering::Relaxed);
+    }
+    helpers
+}
+
+/// Flushes `VICTORY_FLUSH_INLINE_KB` ran on the calling thread, since the start.
+pub(crate) static FLUSH_INLINE: AtomicU64 = AtomicU64::new(0);
+
+/// [`wide_each_scoped`], waking at most `helpers` of the kept threads (0: all
+/// the work on this thread; `usize::MAX`: as before). Which pieces run, and
+/// each piece itself, are the same whoever runs them.
+pub(crate) fn wide_each_scoped_with(len: usize, grain: usize, helpers: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     let grain = grain.max(1);
     if len == 0 {
         return;
     }
-    if len <= grain || wide_threads() == 0 {
+    if len <= grain || helpers == 0 || wide_threads() == 0 {
         f(0, len);
         return;
     }
@@ -3186,7 +3234,7 @@ pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usiz
         }
         return;
     }
-    let wake = (chunks - 1).min(wide_threads());
+    let wake = (chunks - 1).min(helpers.min(wide_threads()));
     if wake >= wide_threads() {
         workers.more.notify_all();
     } else {
@@ -3641,6 +3689,48 @@ mod wide_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// B.17 `VICTORY_FLUSH_INLINE_KB` (turing 4f7b86b79).
+    #[test]
+    fn helpers_for_counts_a_mib_each_under_the_cap_and_none_below_the_threshold() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(super::helpers_for(0, 0, 6), 6);
+        assert_eq!(super::helpers_for(10 * MIB, 0, 6), 6);
+        assert_eq!(super::helpers_for(0, 64 << 10, 6), 0);
+        assert_eq!(super::helpers_for((64 << 10) - 1, 64 << 10, 6), 0);
+        assert_eq!(super::helpers_for(64 << 10, 64 << 10, 6), 1);
+        assert_eq!(super::helpers_for(MIB, 64 << 10, 6), 1);
+        assert_eq!(super::helpers_for(MIB + 1, 64 << 10, 6), 2);
+        assert_eq!(super::helpers_for(5 * MIB, 64 << 10, 6), 5);
+        assert_eq!(super::helpers_for(100 * MIB, 64 << 10, 6), 6);
+    }
+
+    /// Below the threshold every piece runs on the calling thread, with the
+    /// same result as with helpers.
+    #[test]
+    fn inline_flush_runs_on_the_calling_thread_and_matches_the_helper_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let me = std::thread::current().id();
+        let work = |helpers: usize| {
+            let hits: Vec<AtomicUsize> = (0..200).map(|_| AtomicUsize::new(0)).collect();
+            let off_thread = AtomicUsize::new(0);
+            super::wide_each_scoped_with(hits.len(), 1, helpers, &|lo, hi| {
+                if std::thread::current().id() != me {
+                    off_thread.fetch_add(1, Ordering::Relaxed);
+                }
+                for (i, slot) in hits[lo..hi].iter().enumerate() {
+                    slot.fetch_add(lo + i + 1, Ordering::Relaxed);
+                }
+            });
+            let got: Vec<usize> = hits.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+            (got, off_thread.load(Ordering::Relaxed))
+        };
+        let (inline, off) = work(0);
+        assert_eq!(off, 0);
+        let (helped, _) = work(usize::MAX);
+        assert_eq!(inline, helped);
+        assert!(inline.iter().enumerate().all(|(i, &n)| n == i + 1));
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn streaming_snapshot_preserves_unaligned_edges_and_surrounding_bytes() {
@@ -4021,6 +4111,25 @@ const KERNEL_PAGE: usize = 4096;
 fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
+
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up
+/// (`VICTORY_TAKE_BLOCKS=1`, B.17; off by default: the page goes up whole,
+/// as before). Only where [`Shadow::take`] copies without
+/// `crate::host::upcheck`, as the landing echo does.
+///
+/// From aspect e01358416, itself from ProjectLeonida/mandy 6d0ba44 and
+/// d920d85 (`LEONIDA_TAKE_BLOCKS`). Their numbers (RTX 4060 Ti 16 GB,
+/// standing): 27 to 10 MB a frame over the bus, frame median -1.69 ms.
+/// Not measured on the RTX 5060 here.
+pub(crate) fn take_blocks() -> bool {
+    crate::asked_for!("VICTORY_TAKE_BLOCKS")
+}
+
+/// B.17 `VICTORY_TAKE_BLOCKS`: pages looked at that no landing was noted
+/// in, and bytes of them found unchanged (not sent).
+pub(crate) static TAKE_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether a copy remembers more of the ranges it took whole than the last
 /// one and the longest (`ranged`): a slot each in a small table of its own,
@@ -5609,7 +5718,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -5617,13 +5726,40 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// B.17 (aspect e01358416): with every page looked at
+    /// ([`super::take_blocks`]), only the 4 KiB the title changed go up,
+    /// landing or not.
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -5873,6 +6009,190 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+}
+
+/// `VICTORY_L0_SLOT_EVICT=1` (B.17, opt-in; linko 6764f394d from
+/// Dipuuu111/VIctory-NVIDIA-Lite 0673ea2d, 9fa00968, 5731c480): under
+/// pressure on the PC's memory shared with the card
+/// ([`crate::residency::shared_pressured`]) or on its own
+/// ([`crate::residency::pressured`]), the descriptor slots that alone keep
+/// an idle window from [`let_go_idle`] go back to null ([`let_go_shown`]),
+/// and the next sweep lets the window go; a draw's table or the pass over
+/// the heap makes a slot again when it is read. `VICTORY_SLOT_EVICT` does
+/// this for textures only. With linko's weak buffer sweep
+/// (`VICTORY_SWEEP_WEAK`), shared GPU memory at a loading screen on a 16 GB
+/// laptop went from 6.6 to 4.9 GB in their run (not measured here).
+pub(crate) fn l0_slot_evict() -> bool {
+    crate::asked_for!("VICTORY_L0_SLOT_EVICT")
+}
+
+/// Most bytes of windows [`let_go_shown`] frees the slots of in one sweep.
+const SHOWN_MOST: u64 = 256 << 20;
+
+/// What [`let_go_shown`] aims to let go in one sweep: down to 68 % of the
+/// shared budget (`shared`: budget, use) under its pressure, [`SHOWN_MOST`]
+/// under the PC's own, never more than that.
+pub(crate) fn shown_to_let_go(shared: Option<(u64, u64)>, shared_pressured: bool, host_pressured: bool) -> u64 {
+    if host_pressured {
+        return SHOWN_MOST;
+    }
+    match shared {
+        Some((budget, used)) if shared_pressured && budget > 0 => {
+            used.saturating_sub((u128::from(budget) * 68 / 100) as u64).min(SHOWN_MOST)
+        }
+        _ => 0,
+    }
+}
+
+/// Of idle windows only slots keep (host buffer, last use, bytes, whether a
+/// slot of it is one shaders pick by index, whether none of its title
+/// memory is mapped), the oldest that cover `need`. A slot picked by index
+/// has no draw to make it again before a shader reads it, only the pass
+/// over the heap: such a window goes only when no read through it could be
+/// right.
+fn shown_victims(windows: Vec<(usize, u64, u64, bool, bool)>, need: u64) -> Vec<usize> {
+    let copies = windows
+        .into_iter()
+        .filter(|&(_, _, _, indexed, unmapped)| !indexed || unmapped)
+        .map(|(raw, used, bytes, ..)| (raw, used, bytes))
+        .collect();
+    crate::resource::oldest_covering(copies, need)
+}
+
+/// Since the start: windows whose slots [`let_go_shown`] put back to null,
+/// their bytes, the slots, and sweeps that found pressure.
+pub(crate) static SHOWN_LET_GO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Called by the host's sweep after [`let_go_idle`]: with
+/// [`l0_slot_evict`], notes the shared memory's pressure and runs
+/// [`let_go_shown`]. Off: nothing.
+pub(crate) fn let_go_shown_sweep(video: Option<[u64; 4]>) {
+    if !l0_slot_evict() {
+        return;
+    }
+    crate::residency::note_shared(video);
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let_go_shown(video, idle_ms, 4);
+}
+
+/// [`l0_slot_evict`]: windows idle by [`let_go_idle`]'s measure (`idle_ms`,
+/// `frames`) that only title slots keep, slots no draw's table showed
+/// since then, have those slots put back to null.
+#[cfg(windows)]
+fn let_go_shown(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    let cutoff = crate::resource::record_frame_ring(frame, now_ms, idle_ms);
+    let shared = video.map(|[_, _, budget, used]| (budget, used));
+    let need = shown_to_let_go(shared, crate::residency::shared_pressured(), crate::residency::pressured());
+    let (true, Some(cutoff)) = (need > 0, cutoff) else {
+        return;
+    };
+    SHOWN_LET_GO[3].fetch_add(1, Ordering::Relaxed);
+    let mut idle: Vec<(usize, u64, u64, u64)> = Vec::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for s in map.values() {
+            let used = s.used.load(Ordering::Relaxed);
+            if Arc::strong_count(s) == 1
+                && s.card.is_none()
+                && !s.mapped
+                && s.place.is_none()
+                && crate::host::long_ago(used, idle_ms, frames)
+                && crate::host::references(&s.buffer) > 1
+            {
+                idle.push((windows::core::Interface::as_raw(&s.buffer) as usize, used, s.start, s.len));
+            }
+        }
+    }
+    if idle.is_empty() {
+        return;
+    }
+    let raws: std::collections::HashSet<usize> = idle.iter().map(|&(raw, ..)| raw).collect();
+    let mut slots = crate::descriptor::evictable_window_slots(&raws, frame, cutoff);
+    let mut bytes_of = std::collections::HashMap::new();
+    let shown: Vec<(usize, u64, u64, bool, bool)> = idle
+        .into_iter()
+        .filter_map(|(raw, used, start, len)| {
+            let indexed = slots.get(&raw)?.1;
+            let unmapped = indexed && crate::texture::mapped_bytes(start as *const u8, len as usize) == 0;
+            bytes_of.insert(raw, len);
+            Some((raw, used, len, indexed, unmapped))
+        })
+        .collect();
+    let candidates = shown.len();
+    let (mut went, mut bytes, mut reset) = (0u64, 0u64, 0u64);
+    for raw in shown_victims(shown, need) {
+        let Some((of, _)) = slots.remove(&raw) else {
+            continue;
+        };
+        let n = crate::descriptor::evict_window_slots(raw, &of);
+        reset += n;
+        if n == of.len() as u64 {
+            went += 1;
+            bytes += bytes_of.get(&raw).copied().unwrap_or(0);
+        }
+    }
+    if reset == 0 {
+        return;
+    }
+    let this = [went, bytes, reset];
+    let all = [0, 1, 2].map(|i| SHOWN_LET_GO[i].fetch_add(this[i], Ordering::Relaxed) + this[i]);
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if now_ms >= last + 5_000 && LAST_LOG.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            windows = went,
+            mib = bytes >> 20,
+            slots = reset,
+            candidates,
+            need_mib = need >> 20,
+            shared_used_mib = shared.map_or(0, |(_, used)| used >> 20),
+            shared_budget_mib = shared.map_or(0, |(budget, _)| budget >> 20),
+            all_windows = all[0],
+            all_mib = all[1] >> 20,
+            all_slots = all[2],
+            "idle L0 windows kept only by descriptor slots: slots back to null, the next sweep lets the windows go (VICTORY_L0_SLOT_EVICT)"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn let_go_shown(_video: Option<[u64; 4]>, _idle_ms: u64, _frames: u64) {}
+
+#[cfg(test)]
+mod b17_shown_tests {
+    use super::{SHOWN_MOST, shown_to_let_go, shown_victims};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn shared_pressure_aims_at_68_percent_of_the_budget_a_sweep_at_a_time() {
+        let budget = 7000 * MIB;
+        assert_eq!(shown_to_let_go(Some((budget, 4700 * MIB)), true, false), 0);
+        assert_eq!(shown_to_let_go(Some((budget, 4800 * MIB)), true, false), 40 * MIB);
+        assert_eq!(shown_to_let_go(Some((budget, 6500 * MIB)), true, false), SHOWN_MOST);
+    }
+
+    #[test]
+    fn nothing_is_let_go_without_pressure_or_numbers() {
+        assert_eq!(shown_to_let_go(Some((7000 * MIB, 6500 * MIB)), false, false), 0);
+        assert_eq!(shown_to_let_go(Some((0, 6500 * MIB)), true, false), 0);
+        assert_eq!(shown_to_let_go(None, true, false), 0);
+        assert_eq!(shown_to_let_go(None, false, true), SHOWN_MOST);
+    }
+
+    #[test]
+    fn indexed_windows_go_only_when_unmapped_oldest_first() {
+        let w = vec![
+            (0x30, 5, 10 * MIB, false, false),
+            (0x10, 1, 10 * MIB, true, false),
+            (0x20, 2, 10 * MIB, true, true),
+            (0x40, 9, 10 * MIB, false, false),
+        ];
+        assert_eq!(shown_victims(w.clone(), 15 * MIB), vec![0x20, 0x30]);
+        assert_eq!(shown_victims(w, 1), vec![0x20]);
     }
 }
 
@@ -8018,8 +8338,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -8033,11 +8354,15 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                if all && !landed {
+                    TAKE_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
+                }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -8081,6 +8406,9 @@ impl Shadow {
         });
         if echo_same != 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+            if all {
+                TAKE_BLOCKS[1].fetch_add(echo_same, Ordering::Relaxed);
+            }
         }
         if echo_diff != 0 {
             ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
@@ -8100,8 +8428,13 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                // (`VICTORY_TAKE_BLOCKS`: every page so, not only those a
+                // landing was noted in.)
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };

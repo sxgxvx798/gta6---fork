@@ -948,6 +948,8 @@ fn sweep() {
     memory_now(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    // B.17 `VICTORY_L0_SLOT_EVICT=1` (off: returns at once).
+    crate::shadow::let_go_shown_sweep(video);
     crate::texture::let_go_idle();
     if !reclaimed_request {
         crate::resource::let_go_idle();
@@ -15247,7 +15249,15 @@ impl Batch {
                 }
                 let ahead_snap = &self.ahead_snap;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
-                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
+                // Small flushes run here, waking no helper (B.17
+                // `VICTORY_FLUSH_INLINE_KB`; off: every helper, as before).
+                let helpers = crate::shadow::flush_helpers(|| {
+                    self.refreshes
+                        .iter()
+                        .map(|(_, s)| s.first.1 - s.first.0 + s.more.iter().map(|(a, b)| b - a).sum::<usize>())
+                        .sum()
+                });
+                crate::shadow::wide_each_scoped_with(self.refreshes.len(), grain, helpers, &|lo, hi| {
                     let mut noops = 0u64;
                     // A copy's ranges one after the other, on one thread.
                     for (shadow, spans) in &self.refreshes[lo..hi] {
@@ -19365,6 +19375,28 @@ pub(crate) fn transition(
                 // SAFETY: a borrowed pointer; the barrier never releases it.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// [`transition`] of one subresource (B.17 `VICTORY_COPY_MIPS_FIX`).
+pub(crate) fn transition_subresource(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+    subresource: u32,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),

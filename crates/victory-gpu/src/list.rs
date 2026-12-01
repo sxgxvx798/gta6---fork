@@ -1490,6 +1490,21 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// B.17 `VICTORY_COPY_MIPS_FIX=1` (turing 61d03c1f6, off by default): a copy
+/// between two levels or layers of one host texture reads its source level
+/// in COPY_SOURCE ([`copy_texture_region`]). Off: as before (the level is
+/// read while the texture is tracked at COPY_DEST, which D3D12 does not
+/// allow; what a driver then gives is undefined).
+#[cfg(windows)]
+pub(crate) fn copy_mips_fix() -> bool {
+    crate::asked_for!("VICTORY_COPY_MIPS_FIX")
+}
+
+/// Copies `VICTORY_COPY_MIPS_FIX` gave their source level its own state,
+/// since the start.
+#[cfg(windows)]
+pub(crate) static COPY_MIPS_FIXED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The steps of one [`copy_texture_region`], timed: a read back whole; the
 /// source (its upload or the footprint's buffer); the destination's first
 /// contents (zeros or its upload); its levels on demand; the states and the
@@ -1722,6 +1737,13 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // B.17 `VICTORY_COPY_MIPS_FIX=1` (turing 61d03c1f6): both sides are
+        // subresources of one host texture (another level or layer). The
+        // texture is tracked whole at COPY_DEST for the copy, so the level
+        // it reads was read in COPY_DEST, which D3D12 does not allow: the
+        // level read is made COPY_SOURCE for the copy alone, and back.
+        let mips_fix = copy_mips_fix();
+        let mut same_texture = false;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1766,6 +1788,12 @@ extern "system" fn copy_texture_region(
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            if mips_fix {
+                same_texture = texture.as_raw() == to.as_raw() && src.kind != FOOTPRINT && dst.kind != FOOTPRINT;
+                if same_texture && (src.footprint.offset as u32 == u32::MAX || dst.footprint.offset as u32 == u32::MAX) {
+                    return;
+                }
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1856,6 +1884,21 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        // (`VICTORY_COPY_MIPS_FIX`: the level read, COPY_SOURCE for the copy.)
+        let move_source = |before, after| {
+            if same_texture {
+                let barrier = crate::host::transition_subresource(to, before, after, src.footprint.offset as u32);
+                // SAFETY: an open list; the source of this copy is live.
+                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+            }
+        };
+        if same_texture {
+            COPY_MIPS_FIXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            move_source(
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -1868,6 +1911,10 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        move_source(
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+        );
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -1900,6 +1947,13 @@ extern "system" fn copy_texture_region(
             };
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
+            if same_texture {
+                // (`VICTORY_COPY_MIPS_FIX`: the twin's copy reads the texture.)
+                if other.as_raw() == to.as_raw() {
+                    continue;
+                }
+                ensure_state(list, dst.resource, COPY_SOURCE);
+            }
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();

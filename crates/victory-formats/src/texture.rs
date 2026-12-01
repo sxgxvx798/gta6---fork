@@ -127,6 +127,47 @@ pub enum Error {
     TooSmall,
 }
 
+/// Where one subresource's tiled bytes lie ([`Layout::subresource_bytes`]),
+/// in bytes from the texture's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubresourceBytes {
+    /// A mip outside the tail: `height` element rows, in rows of layout
+    /// blocks `rows` element rows high (1: linear) whose bytes follow each
+    /// other, `stride` bytes a row of blocks, the first at `at`. Element
+    /// row `y` is read from the row of blocks `y / rows` alone.
+    Rows { at: u64, stride: u64, rows: u32, height: u32 },
+    /// A mip in the tail: its bytes lie in the `len` bytes at `at`, the
+    /// tail block it shares with the slice's other small mips.
+    Whole { at: u64, len: u64 },
+}
+
+impl SubresourceBytes {
+    /// The bytes all of it lies in: `[start, end)`.
+    pub fn range(self) -> (u64, u64) {
+        match self {
+            SubresourceBytes::Rows { at, stride, rows, height } => (at, at + u64::from(height.div_ceil(rows)) * stride),
+            SubresourceBytes::Whole { at, len } => (at, at + len),
+        }
+    }
+
+    /// The element rows of a mip outside the tail that bytes `[from, to)`
+    /// hold part of, whole rows of blocks (the last clamped to the mip's
+    /// height); `None` if none, or for a mip in the tail.
+    pub fn rows_in(self, from: u64, to: u64) -> Option<std::ops::Range<u32>> {
+        let SubresourceBytes::Rows { at, stride, rows, height } = self else {
+            return None;
+        };
+        let (start, end) = self.range();
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return None;
+        }
+        let first = ((from - at) / stride) as u32;
+        let last = (to - at).div_ceil(stride) as u32;
+        Some(first * rows..(last * rows).min(height))
+    }
+}
+
 /// One plane of a texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Desc {
@@ -1172,8 +1213,72 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, None)
     }
+
+    /// As [`Layout::detile`], for element rows `rows` of a 2D subresource
+    /// alone: row `rows.start` goes to the start of `linear`. What the
+    /// whole detiling writes for those rows, byte for byte; it reads only
+    /// the bytes [`Layout::subresource_bytes`] gives for them, so `tiled`
+    /// (laid out as for [`Layout::detile`]) need hold nothing else.
+    pub fn detile_rows(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        rows: std::ops::Range<u32>,
+        linear: &mut [u8],
+        row_pitch: usize,
+    ) -> Result<(), Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        if self.desc.dimension == Dimension::Tex3d || rows.is_empty() || rows.end > m.height {
+            return Err(Error::Invalid);
+        }
+        if self.xor.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, 0, Some(rows))
+    }
+
+    /// Where the tiled bytes of one subresource of a 2D texture lie, from
+    /// the texture's start (see [`SubresourceBytes`]). `None` where they
+    /// are not rows of consecutive blocks: 3D, multisampled and XOR
+    /// layouts, and those [`Layout::offset`] cannot address.
+    pub fn subresource_bytes(&self, mip: u32, slice: u32) -> Option<SubresourceBytes> {
+        let m = self.mips.get(mip as usize)?;
+        if self.desc.dimension == Dimension::Tex3d
+            || self.thick
+            || self.desc.samples != 1
+            || self.desc.swizzle.xor()
+            || self.xor.is_some()
+            || !self.addressable()
+            || slice >= self.slices
+        {
+            return None;
+        }
+        let slice_at = u64::from(slice) * self.slice_size;
+        let n = u64::from(self.desc.element_bytes);
+        if self.desc.swizzle == Swizzle::LINEAR {
+            return Some(SubresourceBytes::Rows {
+                at: slice_at + m.offset,
+                stride: u64::from(m.pitch) * n,
+                rows: 1,
+                height: m.height,
+            });
+        }
+        if m.tail.is_some() {
+            // The small mips share the slice's first block.
+            return Some(SubresourceBytes::Whole { at: slice_at, len: self.alignment });
+        }
+        let [bw, bh, _] = self.block;
+        Some(SubresourceBytes::Rows {
+            at: slice_at + m.offset,
+            stride: u64::from(m.pitch / bw) * self.alignment,
+            rows: bh,
+            height: m.height,
+        })
+    }
+
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
@@ -1185,7 +1290,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, None)
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -1198,9 +1303,12 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        ys: Option<std::ops::Range<u32>>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
+        // The element rows copied: all of them, or those of [`Layout::detile_rows`].
+        let ys = ys.unwrap_or(0..m.height);
         let first = if self.desc.dimension == Dimension::Tex3d {
             if slice != 0 {
                 return Err(Error::Invalid);
@@ -1217,7 +1325,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let slice_bytes = (m.height as usize - 1)
+        let slice_bytes = (ys.len() - 1)
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
@@ -1272,8 +1380,8 @@ impl Layout {
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+            for y in ys.clone() {
+                let linear_row = z as usize * depth_pitch + (y - ys.start) as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
@@ -1905,6 +2013,119 @@ mod tests {
         // Not addressable: an XOR mode.
         let xor = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
         assert_eq!(xor.coordinate(0), None);
+    }
+
+    /// Layouts for the row tests: odd sizes, block compression, arrays,
+    /// mip tails, linear rows, and every block size.
+    fn row_layouts() -> Vec<Layout> {
+        let mut all = Vec::new();
+        for (w, h, mips, bpe, block, slices, swizzle) in [
+            (273, 171, 4, 4, 1, 3, Swizzle::SW_4KB_S),
+            (512, 512, 10, 8, 4, 1, Swizzle::SW_64KB_S),
+            (512, 256, 8, 16, 4, 2, Swizzle::SW_4KB_D),
+            (300, 200, 5, 1, 1, 1, Swizzle::SW_64KB_D),
+            (64, 64, 7, 8, 1, 2, Swizzle::SW_64KB_S),
+            (1024, 64, 1, 2, 1, 1, Swizzle::SW_256B_S),
+            (100, 37, 3, 4, 1, 2, Swizzle::LINEAR),
+        ] {
+            let d = Desc { depth: slices, block, ..desc(w, h, mips, bpe, swizzle) };
+            all.push(Layout::new(&d).unwrap());
+        }
+        all
+    }
+
+    fn reference(l: &Layout, tiled: &[u8], mip: u32, slice: u32) -> (Vec<u8>, usize) {
+        let m = l.mips[mip as usize];
+        let pitch = (m.width * l.desc.element_bytes) as usize + 12;
+        let len = pitch * m.height as usize;
+        let mut out = vec![0xee; len];
+        l.detile(tiled, mip, slice, &mut out, pitch, len).unwrap();
+        (out, pitch)
+    }
+
+    /// Only `[from, to)` of the real bytes, the rest something else.
+    fn only(tiled: &[u8], from: u64, to: u64) -> Vec<u8> {
+        let mut poisoned = vec![0xa5; tiled.len()];
+        poisoned[from as usize..to as usize].copy_from_slice(&tiled[from as usize..to as usize]);
+        poisoned
+    }
+
+    #[test]
+    fn rows_of_blocks_detile_as_the_whole_mip_does_from_their_own_bytes() {
+        for l in row_layouts() {
+            let tiled: Vec<u8> = (0..l.size).map(|i| (i ^ (i >> 7) ^ (i >> 15)) as u8).collect();
+            let mut spans = Vec::new();
+            for slice in 0..l.slices {
+                for mip in 0..l.desc.mips {
+                    let m = l.mips[mip as usize];
+                    let bytes = l.subresource_bytes(mip, slice).unwrap();
+                    let (from, to) = bytes.range();
+                    assert!(to <= l.size, "{:?} mip {mip} slice {slice}", l.desc);
+                    // What the whole detiling reads lies in the range.
+                    let (full, pitch) = reference(&l, &tiled, mip, slice);
+                    assert_eq!(reference(&l, &only(&tiled, from, to), mip, slice).0, full);
+                    let SubresourceBytes::Rows { at, stride, rows, height } = bytes else {
+                        assert!(m.tail.is_some());
+                        continue;
+                    };
+                    assert!(m.tail.is_none());
+                    assert_eq!(height, m.height);
+                    spans.push((from, to));
+                    let block_rows = height.div_ceil(rows);
+                    for (a, b) in [(0, 1), (block_rows - 1, block_rows), (block_rows / 3, block_rows / 2 + 1), (0, block_rows)] {
+                        let (a, b) = (a.min(block_rows - 1), b.clamp(a + 1, block_rows));
+                        let ys = a * rows..(b * rows).min(height);
+                        let poisoned = only(&tiled, at + u64::from(a) * stride, at + u64::from(b) * stride);
+                        let row = (m.width * l.desc.element_bytes) as usize;
+                        let mut band = vec![0xee; (ys.len() - 1) * pitch + row];
+                        l.detile_rows(&poisoned, mip, slice, ys.clone(), &mut band, pitch).unwrap();
+                        assert_eq!(band, full[ys.start as usize * pitch..][..band.len()], "{:?} mip {mip} rows {ys:?}", l.desc);
+                        assert_eq!(bytes.rows_in(at + u64::from(a) * stride, at + u64::from(b) * stride), Some(ys));
+                    }
+                }
+            }
+            // The mips outside the tail do not share a byte.
+            spans.sort_unstable();
+            assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{:?}", l.desc);
+        }
+    }
+
+    #[test]
+    fn a_byte_range_names_the_rows_of_blocks_it_touches() {
+        let rows = SubresourceBytes::Rows { at: 0x1000, stride: 0x400, rows: 8, height: 30 };
+        assert_eq!(rows.range(), (0x1000, 0x2000));
+        assert_eq!(rows.rows_in(0, 0x1000), None);
+        assert_eq!(rows.rows_in(0x2000, 0x3000), None);
+        assert_eq!(rows.rows_in(0x1000, 0x1001), Some(0..8));
+        assert_eq!(rows.rows_in(0x13ff, 0x1401), Some(0..16));
+        // The last row of blocks holds the last 6 rows alone.
+        assert_eq!(rows.rows_in(0x1c00, 0x9000), Some(24..30));
+        assert_eq!(rows.rows_in(0, u64::MAX), Some(0..30));
+        assert_eq!(SubresourceBytes::Whole { at: 0, len: 0x10000 }.rows_in(0, 1), None);
+    }
+
+    #[test]
+    fn row_detiling_refuses_what_it_cannot_do() {
+        let l = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_4KB_S)).unwrap();
+        let tiled = vec![0; l.size as usize];
+        let mut out = vec![0; 64 * 256];
+        assert_eq!(l.detile_rows(&tiled, 0, 0, 3..3, &mut out, 256), Err(Error::Invalid));
+        assert_eq!(l.detile_rows(&tiled, 0, 0, 0..65, &mut out, 256), Err(Error::Invalid));
+        assert_eq!(l.detile_rows(&tiled, 1, 0, 0..1, &mut out, 256), Err(Error::Invalid));
+        assert_eq!(l.detile_rows(&tiled, 0, 0, 0..64, &mut out[..63 * 256], 256), Err(Error::TooSmall));
+        assert_eq!(l.detile_rows(&tiled, 0, 0, 8..16, &mut out[..8 * 256], 256), Ok(()));
+        let thick = Layout::new(&Desc { dimension: Dimension::Tex3d, depth: 4, ..desc(64, 64, 1, 4, Swizzle::SW_64KB_S) }).unwrap();
+        assert_eq!(thick.subresource_bytes(0, 0), None);
+        let msaa = Layout::new(&Desc { samples: 4, ..desc(64, 64, 1, 4, Swizzle::SW_64KB_S) }).unwrap();
+        assert_eq!(msaa.subresource_bytes(0, 0), None);
+        // XOR modes pick the pipe with bits above the block: not rows.
+        let mut xor = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        xor.configure_xor(PipeConfig::Pipes8Packers4);
+        assert!(xor.addressable());
+        assert_eq!(xor.subresource_bytes(0, 0), None);
+        let tiled = vec![0; xor.size as usize];
+        let mut out = vec![0; 256 * 1024];
+        assert_eq!(xor.detile_rows(&tiled, 0, 0, 0..8, &mut out, 1024), Err(Error::Unsupported));
     }
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {

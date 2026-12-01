@@ -750,6 +750,14 @@ impl Drop for State {
     }
 }
 
+/// `VICTORY_HEAPS_BOTH=1` (B.17, upstream #4806): see [`State::bind`].
+pub(crate) fn heaps_both() -> bool {
+    crate::asked_for!("VICTORY_HEAPS_BOTH")
+}
+
+/// Draws and dispatches `VICTORY_HEAPS_BOTH` skipped for a missing heap.
+pub(crate) static HEAPS_BOTH_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl State {
     /// Gives back only dynamic slots once this detached list's host fence
     /// has completed. Leave backing state to the original cleanup point.
@@ -779,6 +787,14 @@ impl State {
         if self.tables_gone {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        // (B.17 `VICTORY_SLOTS_BESIDE`: handed to a thread of their own;
+        // given back here, as before, where it cannot take them.)
+        if crate::descriptor::slots_beside() && !self.dynamic.is_empty() {
+            let ranges = std::mem::take(&mut self.dynamic);
+            if let Err(back) = crate::descriptor::release_dynamic_soon(ranges, retire_resources) {
+                self.dynamic = back;
+            }
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
         self.dynamic.clear();
@@ -964,11 +980,42 @@ impl<T> Default for HeapRanges<T> {
     }
 }
 
+/// A host copy a heap's slot showed at its last sweep: held strongly (the
+/// default, as before), or weakly with `VICTORY_SWEEP_WEAK=1` (B.17, linko
+/// 1361964fa from VIctory-NVIDIA-Lite 0aca5809): a heap that is not swept
+/// again after a scene change then no longer keeps the copies its slots
+/// last showed, and their windows, alive (4+ GB of shared GPU memory on a
+/// 16 GB laptop across loading screens, as linko measured).
+pub(crate) enum SweepRef {
+    Strong(std::sync::Arc<crate::shadow::Shadow>),
+    Weak(std::sync::Weak<crate::shadow::Shadow>),
+}
+
+impl SweepRef {
+    /// `Shadow::is_taken_over` of the copy; a weak one let go since counts
+    /// as taken over, so its slot is looked at again now.
+    fn is_taken_over(&self) -> bool {
+        match self {
+            SweepRef::Strong(shadow) => shadow.is_taken_over(),
+            SweepRef::Weak(weak) => weak.upgrade().is_none_or(|shadow| shadow.is_taken_over()),
+        }
+    }
+}
+
+/// `VICTORY_SWEEP_WEAK=1`: see [`SweepRef`].
+pub(crate) fn sweep_weak() -> bool {
+    crate::asked_for!("VICTORY_SWEEP_WEAK")
+}
+
+/// Views the weak sweep found gone (their copy let go since its heap's
+/// last sweep), and weak references made.
+pub(crate) static SWEEP_WEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Descriptor-derived references belong to the heap that produced them.
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: HeapRanges<SweepRef>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
@@ -2018,12 +2065,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made");
         crate::host::log_removal_context();
     }
+    let weak = sweep_weak();
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
             }
-            range
+            let (shadow, from, to) = range;
+            if weak {
+                SWEEP_WEAK[1].fetch_add(1, Ordering::Relaxed);
+                (SweepRef::Weak(std::sync::Arc::downgrade(&shadow)), from, to)
+            } else {
+                (SweepRef::Strong(shadow), from, to)
+            }
         });
         ranges.set(index, range);
     }
@@ -2036,7 +2090,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
+    for (held, from, to) in ranges.ranges() {
+        let upgraded;
+        let shadow = match held {
+            SweepRef::Strong(shadow) => shadow,
+            SweepRef::Weak(weak) => {
+                let Some(shadow) = weak.upgrade() else {
+                    SWEEP_WEAK[0].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                upgraded = shadow;
+                &upgraded
+            }
+        };
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| {
@@ -2942,6 +3008,18 @@ impl State {
             }
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+            }
+            // `VICTORY_HEAPS_BOTH=1` (B.17, upstream #4806): a draw or
+            // dispatch whose view or sampler heap is missing (a fallback
+            // heap that could not be made) is skipped, and the heaps are
+            // tried again at the next one, instead of binding the root
+            // signature with one heap and never asking again until the
+            // title's heaps change. Off: as before.
+            if heaps_both() && (view_heap.is_none() || sampler_heap.is_none()) {
+                self.host_heaps_set = false;
+                HEAPS_BOTH_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                once!("descriptor heap unavailable; skipping draw or dispatch until both heaps can be bound");
+                return false;
             }
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n_heaps = 0;

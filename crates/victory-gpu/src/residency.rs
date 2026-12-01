@@ -395,6 +395,53 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the PC's memory shared with the card (`NON_LOCAL`, the L0 heaps;
+/// Windows caps it at half the RAM) is pressed: from 78 % of its budget,
+/// until under 70 % again (B.17, VIctory-NVIDIA-Lite 79777405 via linko).
+/// Asked only by `VICTORY_L0_SLOT_EVICT`.
+pub(crate) fn next_shared_pressure(was: bool, budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let line = if was { 70 } else { 78 };
+    u128::from(used) * 100 >= u128::from(budget) * line
+}
+
+/// With `Host::video_memory`'s numbers (budget and use of shared memory
+/// last); without them the last state stays.
+pub(crate) fn note_shared(memory: Option<[u64; 4]>) {
+    let Some([_, _, budget, used]) = memory else { return };
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let now = next_shared_pressure(was, budget, used);
+    if now != was {
+        SHARED_PRESSURED.store(now, Ordering::Relaxed);
+        tracing::info!(pressured = now, shared_used_mib = used >> 20, shared_budget_mib = budget >> 20, "shared GPU memory pressure");
+    }
+}
+
+pub(crate) fn shared_pressured() -> bool {
+    SHARED_PRESSURED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod b17_shared_tests {
+    use super::next_shared_pressure;
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn shared_pressure_starts_at_78_percent_and_ends_under_70() {
+        let budget = 100 * MIB;
+        assert!(!next_shared_pressure(false, budget, 77 * MIB));
+        assert!(next_shared_pressure(false, budget, 78 * MIB));
+        assert!(next_shared_pressure(true, budget, 70 * MIB));
+        assert!(!next_shared_pressure(true, budget, 69 * MIB));
+        assert!(!next_shared_pressure(true, 0, 69 * MIB));
+        assert!(!next_shared_pressure(false, 0, u64::MAX));
+    }
+}
+
 /// How long host copies of placed textures whose title memory is no longer
 /// mapped may stay cached, when the PC's own memory is tight: 5 s below a
 /// quarter of RAM (at most 16 GiB left), 1 s below 8 GiB. `None`: enough

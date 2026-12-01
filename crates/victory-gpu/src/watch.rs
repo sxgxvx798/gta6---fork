@@ -1858,6 +1858,19 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
     })
 }
 
+/// As [`writes_since`], with the pages (page numbers, in order) written
+/// after asking `since`: what a texture refreshed by rows of blocks reads
+/// again (`crate::texture`'s `refresh_rows`).
+pub(crate) fn pages_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, Vec<usize>)> {
+    writes_with(start, end, guarded, |j, first, last| {
+        if j.sync_epochs {
+            WRITTEN_EPOCHS.collect_range(first, last).into_iter().filter(|&(_, w)| w > since).map(|(p, _)| p).collect()
+        } else {
+            j.written.range(first..last).filter(|&(_, &w)| w > since).map(|(&p, _)| p).collect()
+        }
+    })
+}
+
 fn writes_with<T>(
     start: usize,
     end: usize,

@@ -500,6 +500,52 @@ if defined V5B_BUF_IDLE_S set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_BUFFER_COPY
 if defined V5B_BUF_IDLE_FREE_MB set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_BUFFER_COPY_IDLE_FREE_MB=%V5B_BUF_IDLE_FREE_MB%"
 if defined V5B_LAND_THREADS set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_LAND_THREADS=%V5B_LAND_THREADS%"
 if defined V5B_SMALL_TILES set "V5B_B16_AB=%V5B_B16_AB% --set VICTORY_LEVELS_SMALL_TILES=%V5B_SMALL_TILES%"
+rem B.17 (EXPERIMENTAL, empty unless V5B_B17 is set before a launcher: STABLE,
+rem B.11-B.16 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B17_OPEN_PROBLEMS_PORTS.md.
+rem   V5B_B17=all  everything below (1 to 3 together).
+rem   V5B_B17=1  P1 textures: TEXTURE_ROWS=1 (a written page detiles and
+rem              copies only its rows of blocks; #4808), TEXTURE_BLIND_ONCE=1
+rem              (a still guarded texture hashed once a frame, not at every
+rem              list; texpass), COPY_MIPS_FIX=1 (a copy between levels of one
+rem              texture reads its level as COPY_SOURCE: wrong mips), HEAPS_
+rem              BOTH=1 (no draw with one descriptor heap; #4806).
+rem   V5B_B17=2  P2 memory: SWEEP_WEAK=1 (the buffer sweep no longer keeps
+rem              copies alive; shared GPU memory), L0_SLOT_EVICT=1 (idle
+rem              windows only slots keep let go under pressure), POOL_BEST_
+rem              FIT=1 (texture pool pieces in the tightest hole: whole blocks
+rem              free up).
+rem   V5B_B17=3  P3 CPU: TAKE_BLOCKS=1 (written pages go up by the 4 KiB that
+rem              changed), SLOTS_BESIDE=1 (lists' dynamic slots given back on
+rem              a thread of their own), FLUSH_INLINE_KB=64 (small refresh
+rem              flushes without waking helpers).
+rem   V5B_B17=none  nothing switched, the new columns.
+rem A/B switches (empty: off), for any launcher that adds V5B_B17_AB:
+rem   V5B_WAIT_RESIDENT=textures  new card memory waited for only for
+rem                               textures (base switch; +0.5 fps in aspect's
+rem                               A/B on its tree, not measured here).
+rem   V5B_D3D12_BACKGROUND=0      the driver's background shader work off
+rem                               (base switch).
+rem   V5B_FLUSH_INLINE_KB=256     another inline-flush threshold.
+rem   V5B_TEXTURE_ROWS=0 / V5B_BLIND_ONCE=0 / V5B_SWEEP_WEAK=0 /
+rem   V5B_L0_EVICT=0 / V5B_TAKE_BLOCKS=0   one P switch off again.
+set "V5B_B17_P1=--set VICTORY_TEXTURE_ROWS=1 --set VICTORY_TEXTURE_BLIND_ONCE=1 --set VICTORY_COPY_MIPS_FIX=1 --set VICTORY_HEAPS_BOTH=1"
+set "V5B_B17_P2=--set VICTORY_SWEEP_WEAK=1 --set VICTORY_L0_SLOT_EVICT=1 --set VICTORY_POOL_BEST_FIT=1"
+set "V5B_B17_P3=--set VICTORY_TAKE_BLOCKS=1 --set VICTORY_SLOTS_BESIDE=1 --set VICTORY_FLUSH_INLINE_KB=64"
+set "V5B_B17_SET="
+if "%V5B_B17%"=="all" set "V5B_B17_SET=%V5B_B17_P1% %V5B_B17_P2% %V5B_B17_P3%"
+if "%V5B_B17%"=="1" set "V5B_B17_SET=%V5B_B17_P1%"
+if "%V5B_B17%"=="2" set "V5B_B17_SET=%V5B_B17_P2%"
+if "%V5B_B17%"=="3" set "V5B_B17_SET=%V5B_B17_P3%"
+set "V5B_B17_AB="
+if defined V5B_WAIT_RESIDENT set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_WAIT_RESIDENT=%V5B_WAIT_RESIDENT%"
+if defined V5B_D3D12_BACKGROUND set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_D3D12_BACKGROUND=%V5B_D3D12_BACKGROUND%"
+if defined V5B_FLUSH_INLINE_KB set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_FLUSH_INLINE_KB=%V5B_FLUSH_INLINE_KB%"
+if defined V5B_TEXTURE_ROWS set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_TEXTURE_ROWS=%V5B_TEXTURE_ROWS%"
+if defined V5B_BLIND_ONCE set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_TEXTURE_BLIND_ONCE=%V5B_BLIND_ONCE%"
+if defined V5B_SWEEP_WEAK set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_SWEEP_WEAK=%V5B_SWEEP_WEAK%"
+if defined V5B_L0_EVICT set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_L0_SLOT_EVICT=%V5B_L0_EVICT%"
+if defined V5B_TAKE_BLOCKS set "V5B_B17_AB=%V5B_B17_AB% --set VICTORY_TAKE_BLOCKS=%V5B_TAKE_BLOCKS%"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 

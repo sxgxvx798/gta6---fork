@@ -239,12 +239,49 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// The lowest place for `len` bytes at a multiple of `align`
+    /// (`VICTORY_POOL_BEST_FIT=1`: the tightest, [`Ranges::tightest`]).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        self.take_with(len, align, best_fit())
+    }
+
+    /// The tightest place for `len` bytes at a multiple of `align`: the free
+    /// range with the least left over after the alignment, the lowest such
+    /// on a tie; an exact fit ends the look. First-fit takes the lowest
+    /// place always, so small pieces are cut from a block's big ranges
+    /// while its small holes stay: the holes never join into a whole block
+    /// for [`Pool::reclaim`] to let go (foxhound 47bd47b7, PR #54 by
+    /// hatefulpineapple, via enhanced ea0af1a2c: 1.1 to 1.9 GB stood free
+    /// in blocks on an RTX 4070 SUPER; not measured here).
+    fn tightest(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at + len > start + size {
+                continue;
+            }
+            let leftover = start + size - at - len;
+            if leftover == 0 {
+                return Some((start, size, at));
+            }
+            // Ascending starts: a strict less keeps the lowest on a tie.
+            if best.is_none_or(|(left, ..)| leftover < left) {
+                best = Some((leftover, start, size, at));
+            }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
+    }
+
+    /// [`Ranges::take`], first fit or (`best`) the tightest.
+    fn take_with(&mut self, len: u64, align: u64, best: bool) -> Option<u64> {
+        let (start, size, at) = if best {
+            self.tightest(len, align)?
+        } else {
+            self.0.iter().find_map(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                (at + len <= start + size).then_some((start, size, at))
+            })?
+        };
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -271,6 +308,12 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+}
+
+/// `VICTORY_POOL_BEST_FIT=1` (B.17, off by default): a piece of a pool's
+/// block takes the tightest free range, not the lowest ([`Ranges::tightest`]).
+fn best_fit() -> bool {
+    crate::asked_for!("VICTORY_POOL_BEST_FIT")
 }
 
 /// A part of a block.
@@ -1645,6 +1688,35 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// B.17 `VICTORY_POOL_BEST_FIT`: a small piece takes the tightest hole,
+    /// not the lowest range that fits; first fit is as before.
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        let mut r = Ranges::new(4096);
+        assert_eq!(r.take_with(2048, 1, true), Some(0));
+        assert_eq!(r.take_with(256, 1, true), Some(2048));
+        assert_eq!(r.take_with(1536, 1, true), Some(2304));
+        r.give(0, 2048);
+        // Free: the big [0, 2048) and the exact hole [3840, 4096).
+        let mut first = Ranges(r.0.clone());
+        assert_eq!(first.take_with(256, 1, false), Some(0), "first fit: the lowest");
+        assert_eq!(r.take_with(256, 1, true), Some(3840));
+        assert_eq!(r.take_with(2048, 1, true), Some(0));
+        let mut t = Ranges::new(1024);
+        for _ in 0..3 {
+            t.take_with(256, 1, true);
+        }
+        t.give(0, 256);
+        t.give(512, 256);
+        assert_eq!(t.take_with(128, 1, true), Some(0));
+        // Alignment counts in what is left over.
+        // [10, 210) leaves 82 after 64 at 64; [300, 400) leaves 16 after 64 at 320.
+        let mut a = Ranges(std::collections::BTreeMap::from([(10, 200), (300, 100)]));
+        let mut b = Ranges(a.0.clone());
+        assert_eq!(a.take_with(64, 64, true), Some(320));
+        assert_eq!(b.take_with(64, 64, false), Some(64));
     }
 
     /// A piece is cut from the fullest block with room, so that a sparse

@@ -4870,6 +4870,19 @@ impl HostHeap {
         self.made.lock(index)
     }
 
+    /// [`HostHeap::texture_slot_evicted`] of a slot showing a host window of
+    /// title memory (B.17 `VICTORY_L0_SLOT_EVICT`, linko 6764f394d from
+    /// VIctory-NVIDIA-Lite): the slot goes in the written set, so the next
+    /// pass over the heap's buffer views makes it again rather than at its
+    /// turn in the round.
+    pub(crate) fn buffer_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize) -> Option<bool> {
+        let evicted = self.texture_slot_evicted(slot, raw)?;
+        if evicted {
+            self.changed.put(slot.index);
+        }
+        Some(evicted)
+    }
+
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
