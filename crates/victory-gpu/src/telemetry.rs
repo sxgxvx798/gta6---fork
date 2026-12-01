@@ -104,11 +104,12 @@ b_rewrite_sized,b_rewrite_kept,b_checked_neutral,b_grow_heap_remade,b_grow_table
 b_pm_private_mb,b_pm_title_private_mb,b_pm_title_mapped_mb,b_pm_host_private_mb,b_pm_host_mapped_mb,b_pm_image_mb,\
 b_pm_biggest_host_mb,b_pm_no_address_mb,b_pm_walk_ms,b_shader_containers_mb,b_shaders_translated_mb,b_host_copies_mb,\
 b_xmem_heap_mb,b_heaps_committed_mb,b_heaps_free_kept_mb,b_mi_commit_mb,b_mi_peak_mb,b_heap_system,\
-b_windows_slot_mb,b_windows_held_mb,b_windows_touched_mb,b_async_landed,b_inplace_late_refused_mb\n";
+b_windows_slot_mb,b_windows_held_mb,b_windows_touched_mb,b_async_landed,b_inplace_late_refused_mb,\
+b_texpass_ms,b_texpass_n,b_texpass_max_ms,b_card_pauses,b_card_back_any,b_checked_kept,b_small_made,b_small_refused_full\n";
 
 /// Columns of [`HEADER`].
 #[cfg(test)]
-const COLUMNS: usize = 153;
+const COLUMNS: usize = 161;
 
 fn csv() -> Option<&'static Mutex<CsvState>> {
     CSV.get_or_init(|| {
@@ -287,6 +288,19 @@ pub(crate) fn record(w: FrameWindow) {
     let [windows_slot, windows_held, windows_touched] = crate::shadow::window_holds().map(|b| b / MIB);
     let async_landed = crate::host::ASYNC_LANDED.load(Ordering::Relaxed);
     let inplace_late_refused = crate::inplace::LATE_REFUSED[1].load(Ordering::Relaxed) / MIB;
+    // B.13: the texture pass whole on the recording thread that ran it, this second (ms a frame,
+    // passes, the longest ms); the card rule's pauses begun and copies it let go made again however
+    // late (`VICTORY_SWEEP_CAPPED_BACK_S`); moved slots kept by `VICTORY_KEEP_SHOWN=checked`;
+    // textures made small for want of room, and those not made small with the card past 97 %
+    // (they show the stand-in until there is room). Counts since the start.
+    let [texpass_us, texpass_n, texpass_max_us] = crate::draw::take_texture_pass_time();
+    let texpass_ms = texpass_us as f64 / 1e3 / f64::from(w.frames.max(1));
+    let texpass_max_ms = texpass_max_us as f64 / 1e3;
+    let card_pauses = crate::resource::CAPPED[crate::resource::C_PAUSES].load(Ordering::Relaxed);
+    let card_back_any = crate::resource::CAPPED[crate::resource::C_BACK_ANY].load(Ordering::Relaxed);
+    let checked_kept = crate::descriptor::host::CHECKED[0].load(Ordering::Relaxed);
+    let small_made = crate::resource::SMALL_COUNTS[0].load(Ordering::Relaxed);
+    let small_refused_full = crate::resource::SMALL_WHY[8].load(Ordering::Relaxed);
 
     if w.over_100ms > 0 {
         static STALL_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -343,7 +357,8 @@ pub(crate) fn record(w: FrameWindow) {
          {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
          {},{},{},{},{},{},\
          {},{},{},{},{},{},{},{},{},{},{},{},\
-         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+         {},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\
+         {:.2},{},{:.2},{},{},{},{},{}",
         w.frames,
         w.rendered_fps,
         fg_mult,
@@ -482,6 +497,14 @@ pub(crate) fn record(w: FrameWindow) {
         windows_touched,
         async_landed,
         inplace_late_refused,
+        texpass_ms,
+        texpass_n,
+        texpass_max_ms,
+        card_pauses,
+        card_back_any,
+        checked_kept,
+        small_made,
+        small_refused_full,
     );
     let _ = state.writer.flush();
 }
@@ -518,5 +541,8 @@ mod tests {
         assert_eq!(names[145], "b_mi_commit_mb");
         assert_eq!(names[147], "b_heap_system");
         assert_eq!(names[152], "b_inplace_late_refused_mb");
+        assert_eq!(names[153], "b_texpass_ms");
+        assert_eq!(names[156], "b_card_pauses");
+        assert_eq!(names[160], "b_small_refused_full");
     }
 }

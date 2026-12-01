@@ -1164,6 +1164,21 @@ pub(crate) fn take_idle_reclaim_request() -> bool {
 }
 
 #[cfg(test)]
+mod pass_time_tests {
+    use super::{AtomicU64, Ordering, pass_time_add};
+
+    /// B.13 (`b_texpass_*`): passes add up, and the longest is kept.
+    #[test]
+    fn pass_times_add_up_and_keep_the_longest() {
+        let t: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        for us in [1_500, 18_000, 700] {
+            pass_time_add(&t, us);
+        }
+        assert_eq!(t.each_ref().map(|n| n.load(Ordering::Relaxed)), [20_200, 3, 18_000]);
+    }
+}
+
+#[cfg(test)]
 mod idle_reclaim_tests {
     use super::idle_reclaim_due;
 
@@ -1642,6 +1657,34 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// bake draw), their loops' nanoseconds by kind, and the passes that stopped
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// RTX 5060 low-memory fork, B.13: the texture pass ([`State::heap_textures`]) whole, from its
+/// entry to its return, on the title's recording thread that runs it, since the telemetry CSV
+/// last took them ([`take_texture_pass_time`]): microseconds, passes, the longest pass's
+/// microseconds. Upstream's `HEAP_TEXTURE_PASSES` times the slot loop only and is taken by the
+/// five-second line. Before moving the pass to a thread of its own (ViceLite
+/// `VICTORY_TEXTURE_PASS_ASIDE`: 15-18 ms a frame there) this says what it costs here.
+pub(crate) static TEXTURE_PASS_TIME: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Adds the pass it was made at the entry of to [`TEXTURE_PASS_TIME`] as it is dropped.
+struct PassTimed(std::time::Instant);
+
+impl Drop for PassTimed {
+    fn drop(&mut self) {
+        pass_time_add(&TEXTURE_PASS_TIME, self.0.elapsed().as_micros() as u64);
+    }
+}
+
+fn pass_time_add(to: &[AtomicU64; 3], us: u64) {
+    to[0].fetch_add(us, Ordering::Relaxed);
+    to[1].fetch_add(1, Ordering::Relaxed);
+    to[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// [`TEXTURE_PASS_TIME`] since the last call, zeroed: microseconds, passes, the longest.
+pub(crate) fn take_texture_pass_time() -> [u64; 3] {
+    TEXTURE_PASS_TIME.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
@@ -4193,6 +4236,8 @@ impl State {
             }
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
+        // B.13: the whole pass, on the thread that records (`b_texpass_*`), however it returns.
+        let _timed = PassTimed(std::time::Instant::now());
         let entered = std::time::Instant::now();
         let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of

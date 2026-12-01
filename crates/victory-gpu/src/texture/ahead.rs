@@ -179,6 +179,26 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
 }
 
+/// `VICTORY_UPLOAD_AHEAD_UNGATED=1` (RTX 5060 low-memory fork, B.13; off: as before; only with
+/// `VICTORY_UPLOAD_AHEAD=1`): a first upload goes ahead even while the commit check
+/// (`residency::allow_staging_growth`) would keep new upload buffers from being made; what is on
+/// its way here is then held to [`UNGATED_MOST`] whatever the PC's RAM. From render-lab
+/// (`VICTORY_UPLOAD_AHEAD_UNGATED`, the gate turned ahead uploads down while staging grew at all,
+/// so on a full PC they went into the lists after all). The cap is this fork's: a 16 GB PC
+/// (issue #1520: the shared 8 GiB cap reached in ~95 s of world load) gets no more on its way
+/// than the 32 MiB it got with the gate.
+fn ungated() -> bool {
+    crate::asked_for!("VICTORY_UPLOAD_AHEAD_UNGATED")
+}
+
+/// The most bytes on their way when ungated ([`ungated`]).
+const UNGATED_MOST: u64 = 32 << 20;
+
+/// The most bytes on their way: `most`, and never past [`UNGATED_MOST`] when `ungated`.
+fn ahead_most(most: u64, ungated: bool) -> u64 {
+    if ungated { most.min(UNGATED_MOST) } else { most }
+}
+
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
@@ -237,8 +257,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
-    if !crate::residency::allow_staging_growth(false)
+    let ungated = ungated();
+    let most = ahead_most(if crate::residency::limited_host_ram() { 32 << 20 } else { MOST }, ungated);
+    if !(ungated || crate::residency::allow_staging_growth(false))
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
@@ -690,5 +711,19 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+}
+
+#[cfg(test)]
+mod ungated_tests {
+    /// Ungated (`VICTORY_UPLOAD_AHEAD_UNGATED=1`), no more than 32 MiB on their way, whatever
+    /// the PC; gated, as before.
+    #[test]
+    fn ungated_is_held_to_32_mib() {
+        use super::{MOST, ahead_most};
+        assert_eq!(ahead_most(MOST, false), MOST);
+        assert_eq!(ahead_most(32 << 20, false), 32 << 20);
+        assert_eq!(ahead_most(MOST, true), 32 << 20);
+        assert_eq!(ahead_most(16 << 20, true), 16 << 20);
     }
 }

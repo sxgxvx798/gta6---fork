@@ -507,8 +507,9 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, with the title memory each holds (`start`, `end`) for
+/// [`send_copied`]'s look by range (`VICTORY_SEND_COPIED_RANGE`).
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -526,9 +527,9 @@ fn carded(shadow: &Arc<Shadow>) {
     };
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    carded.push((shadow.start as usize, (shadow.start + shadow.len) as usize, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -612,7 +613,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
@@ -1245,6 +1246,39 @@ fn card_windows_idle_ms() -> u64 {
     })
 }
 
+/// `VICTORY_REBAR_IDLE_MS` (RTX 5060 low-memory fork, B.13; unset or 0: as before, 0 to 600000):
+/// a window whose copy lies in card memory the CPU maps (resizable BAR,
+/// `VICTORY_WINDOWS_MAPPED`) is let go once idle this long, if that is sooner than the PC's rule
+/// gives; nothing else changes (only the table of windows holds it, no slot views it). From
+/// turing 8bc49a018 (qlfu, 30 Nov, "reclaim idle mapped ReBAR windows"), which gave them
+/// `VICTORY_CARD_WINDOWS_IDLE_MS` (unset in our profiles, so a no-op here as it stood): a time of
+/// their own instead. B.9 run 051655: 1,890-2,134 MB of them in the first minute, held until the
+/// 80 % check refused more.
+fn mapped_windows_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_REBAR_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |ms| ms.min(600_000))
+    })
+}
+
+/// How long a window idles before it goes: `ms` by the other rules, sooner when it is `mapped`
+/// and [`mapped_windows_idle_ms`] is set and shorter.
+fn window_idle_ms(ms: u64, mapped: bool, mapped_ms: u64) -> u64 {
+    if mapped && mapped_ms > 0 { ms.min(mapped_ms) } else { ms }
+}
+
+#[cfg(test)]
+mod rebar_idle_tests {
+    #[test]
+    fn only_mapped_windows_go_sooner_and_only_when_set() {
+        use super::window_idle_ms;
+        assert_eq!(window_idle_ms(30_000, true, 0), 30_000, "unset: as before");
+        assert_eq!(window_idle_ms(30_000, false, 5_000), 30_000, "not mapped");
+        assert_eq!(window_idle_ms(30_000, true, 5_000), 5_000);
+        assert_eq!(window_idle_ms(2_000, true, 5_000), 2_000, "never later");
+    }
+}
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
@@ -1403,7 +1437,14 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let copies = if send_copied_range() {
+        let dst_end = dst.saturating_add(len);
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.iter().filter(|&&(start, end, _)| overlaps(dst, dst_end, start, end)).filter_map(|(_, _, w)| w.upgrade()).collect()
+    } else {
+        carded_copies()
+    };
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -1444,7 +1485,48 @@ pub(crate) fn windows_by_use() -> [u64; 10] {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, w)| w.upgrade()).collect()
+}
+
+/// `VICTORY_SEND_COPIED_RANGE=1` (RTX 5060 low-memory fork, B.13; off: as before):
+/// [`send_copied`] picks the copies in the card's memory that hold the range copied by their
+/// range, under the list's lock, and takes a reference to those alone; before, every copy of the
+/// list was taken (an atomic increment and decrement each, some thousands in the world) for each
+/// buffer copy done on the CPU, and only then was its range looked at. The same copies are sent
+/// to, in the same order. From turing 8bc49a018 (qlfu, 30 Nov, "range-filter CARDED in
+/// send_copied"); unmeasured there.
+fn send_copied_range() -> bool {
+    crate::asked_for!("VICTORY_SEND_COPIED_RANGE")
+}
+
+/// Whether `[a, a_end)` and `[start, end)` share a byte ([`send_copied`]: the same test as its
+/// `from < to` after the cut).
+fn overlaps(a: usize, a_end: usize, start: usize, end: usize) -> bool {
+    a < end && a_end > start
+}
+
+#[cfg(test)]
+mod send_copied_range_tests {
+    /// [`super::overlaps`] misses no copy `send_copied`'s cut keeps, and picks no other for a
+    /// copy of a byte or more (an empty one it may pick, and the cut then passes it by).
+    #[test]
+    fn the_range_look_picks_what_the_cut_keeps() {
+        for dst in 0..12usize {
+            for len in 0..6usize {
+                for start in 0..12usize {
+                    for size in 1..6usize {
+                        let end = start + size;
+                        let kept = dst.max(start) < (dst + len).min(end);
+                        let picked = super::overlaps(dst, dst + len, start, end);
+                        assert!(picked || !kept, "{dst} {len} {start} {end}");
+                        if len > 0 {
+                            assert_eq!(picked, kept, "{dst} {len} {start} {end}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -5388,6 +5470,56 @@ fn stale_pages_in_atomic(base: usize, copied: &[AtomicU64], a: usize, e: usize, 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
+/// `[Shadow::take_all]`'s split: from how many bytes a refresh's runs are taken by several
+/// threads, and how long a part each takes at most. `VICTORY_TAKE_SPLIT_FINE=1` (RTX 5060
+/// low-memory fork, B.13; off: 1 MiB and 256 KiB, as before): 256 KiB and 64 KiB, as turing
+/// 8bc49a018 (qlfu, 30 Nov, "tighten take_all split"; unmeasured there). A refresh of 256 KiB
+/// to 1 MiB was taken by the one thread that asked; one of 1 MiB went to at most four parts. The
+/// same bytes are taken, each once, by whole 64 KiB pages ([`take_parts`]).
+fn take_split() -> (usize, usize) {
+    if crate::asked_for!("VICTORY_TAKE_SPLIT_FINE") { (256 << 10, 64 << 10) } else { (1 << 20, 256 << 10) }
+}
+
+/// `runs` (`bytes` in all) cut to parts of at most `part` bytes that end on a [`PAGE`] boundary
+/// or at their run's end, in order.
+fn take_parts(runs: Vec<(usize, usize, bool)>, bytes: usize, part: usize) -> Vec<(usize, usize, bool)> {
+    let mut parts = Vec::with_capacity(bytes / part + runs.len());
+    for (from, to, known) in runs {
+        let mut at = from;
+        while at < to {
+            // Whole pages to a part.
+            let next = ((at / PAGE) * PAGE + part).min(to);
+            parts.push((at, next, known));
+            at = next;
+        }
+    }
+    parts
+}
+
+#[cfg(test)]
+mod take_split_tests {
+    use super::{PAGE, take_parts};
+
+    /// Both splits cover every run exactly once, in order, with parts no longer than asked.
+    #[test]
+    fn parts_cover_the_runs_exactly() {
+        let runs = vec![(PAGE / 2, 5 * PAGE + 100, true), (7 * PAGE, 7 * PAGE + 10, false), (9 * PAGE + 3, 40 * PAGE, true)];
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
+        for part in [64 << 10, 256 << 10] {
+            let parts = take_parts(runs.clone(), bytes, part);
+            assert_eq!(parts.iter().map(|p| p.1 - p.0).sum::<usize>(), bytes);
+            assert!(parts.iter().all(|p| p.0 < p.1 && p.1 - p.0 <= part));
+            assert!(parts.windows(2).all(|w| w[0].1 <= w[1].0));
+            for (from, to, known) in &runs {
+                let inside: Vec<_> = parts.iter().filter(|p| p.0 >= *from && p.1 <= *to).collect();
+                assert_eq!(inside.first().map(|p| p.0), Some(*from));
+                assert_eq!(inside.last().map(|p| p.1), Some(*to));
+                assert!(inside.iter().all(|p| p.2 == *known));
+            }
+        }
+    }
+}
+
 fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
     const PART: usize = PAGE / 16;
     if parts.iter().all(|&p| p == u16::MAX) {
@@ -5671,10 +5803,13 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
+        let mapped_ms = mapped_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                // B.13 (`VICTORY_REBAR_IDLE_MS`): windows in card memory the CPU maps.
+                let ms = window_idle_ms(ms, s.mapped, mapped_ms);
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
@@ -7567,25 +7702,15 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        let (long, part) = take_split();
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
-            let mut at = from;
-            while at < to {
-                // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
-                parts.push((at, next, known));
-                at = next;
-            }
-        }
+        let parts = take_parts(runs, bytes, part);
         wide_each_scoped(parts.len(), 1, &|lo, hi| {
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);

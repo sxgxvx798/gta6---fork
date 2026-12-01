@@ -112,6 +112,8 @@ cargo build --release --bin victory
 
 B.12: открытые PR апстрима (#4200-#4724) и диффы форков; рентген «невидимых» ~12 GB private (commit без страниц, 23 новые колонки CSV); `ALLOCATOR=system` (#4531), `ASYNC_LAND` (#4396), `INPLACE_SYNC_ONLY` (по #4646), `SUBMIT_SPLIT`/`OFF_LINE`, `WAIT_RESIDENT=textures`; профиль `PLAY_B_EXPERIMENTAL_B12.cmd`: [B12_OPEN_PRS_CPU_AND_RAM_DEEP_DIVE.md](B12_OPEN_PRS_CPU_AND_RAM_DEEP_DIVE.md).
 
+B.13: вскрытие B.11 (run 064419): перелив VRAM от `ROOM_HEADROOM_MB=512`, замёрзшая пауза card rule (окно «вернулась» 10 s → `VICTORY_SWEEP_CAPPED_BACK_S`), путь `b_checked_neutral`, `WINDOW_GROW` на кадр позже; `TAKE_LEAN`/`ASK_SCRATCH`/`COPY_RUNS_WIDE` уже в базе; порты turing 8bc49a018 (`SEND_COPIED_RANGE`, `TAKE_SPLIT_FINE`, `REBAR_IDLE_MS`) и render-lab (`UPLOAD_AHEAD_UNGATED`, 32 MB); колонки `b_texpass_*`, `b_small_*`, 161 колонка; профиль `PLAY_B_EXPERIMENTAL_B13.cmd` с безопасными VRAM-дефолтами: [B13_B11_AUTOPSY_AND_CPU_COPY_SPEEDUPS.md](B13_B11_AUTOPSY_AND_CPU_COPY_SPEEDUPS.md).
+
 ## 6. Что проверено и что нет
 - Проверено в облаке: `cargo check --workspace --tests` и `cargo clippy --workspace --all-targets` под
   `x86_64-pc-windows-msvc`. Предупреждения clippy есть только в строках базы, не в наших.

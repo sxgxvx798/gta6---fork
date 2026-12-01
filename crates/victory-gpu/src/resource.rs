@@ -3526,7 +3526,8 @@ pub(crate) fn let_go_idle() {
                 went,
                 came_back = came,
                 pause_s = capped_pause_ms() / 1000,
-                "the card's rule of the texture sweep pauses: too many of the textures it let go came back within 10 s (VICTORY_SWEEP_CAPPED_BACK_PERCENT)"
+                back_s = capped_back_ms() / 1000,
+                "the card's rule of the texture sweep pauses: too many of the textures it let go came back soon (VICTORY_SWEEP_CAPPED_BACK_PERCENT, VICTORY_SWEEP_CAPPED_BACK_S)"
             );
         }
         paused
@@ -4037,6 +4038,28 @@ fn capped_back_share() -> u64 {
     *S.get_or_init(|| capped_env("VICTORY_SWEEP_CAPPED_BACK_PERCENT", 3, 1, 100))
 }
 
+/// How soon after the card's rule let a copy go its coming back counts against the rule
+/// (`VICTORY_SWEEP_CAPPED_BACK_S`, RTX 5060 low-memory fork, B.13; unset: 10, as before; 5 to
+/// 600), ms. It also sets which copies are kept from the rule for longer ([`back_protect_ms`]).
+///
+/// Why (B.11 run 064419): the rule paused 149 looks in the first 3 minutes and never again. Over
+/// the budget from the fourth minute on, its aim out of reach (`b_card_unreachable`), it let go
+/// only copies idle 30 s or more (`VICTORY_SWEEP_CAPPED_IDLE_S`), about 100 a second; 1.4 % of
+/// them came back within 10 s (1,278 of 92,342), under the 3 % that pauses it, while of the
+/// 120,699 textures let go in all (every rule) 25,138 were made again (21 %): most later than
+/// 10 s, as the camera turned back, showing the stand-in meanwhile.
+#[cfg(windows)]
+fn capped_back_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| back_window_ms(std::env::var("VICTORY_SWEEP_CAPPED_BACK_S").ok().and_then(|v| v.trim().parse::<u64>().ok())))
+}
+
+/// [`capped_back_ms`] from the switch's seconds (`None`: unset).
+#[cfg(any(windows, test))]
+fn back_window_ms(seconds: Option<u64>) -> u64 {
+    seconds.map_or(10, |s| s.clamp(5, 600)) * 1000
+}
+
 /// How long it pauses (`VICTORY_SWEEP_CAPPED_PAUSE_S`, 60; 5 to 900), ms.
 #[cfg(windows)]
 fn capped_pause_ms() -> u64 {
@@ -4085,7 +4108,8 @@ fn card_came_back(r: &Resource, bytes: u64) {
     if swept == 0 {
         return;
     }
-    let fast = !crate::host::long_ago(swept, 10_000, 0);
+    CAPPED[C_BACK_ANY].fetch_add(1, Relaxed);
+    let fast = !crate::host::long_ago(swept, capped_back_ms(), 0);
     if fast {
         CAPPED[C_BACK].fetch_add(1, Relaxed);
         CAPPED[C_BACK_BYTES].fetch_add(bytes, Relaxed);
@@ -4162,7 +4186,7 @@ fn card_backoff_weighed(
 /// bytes, those back within 10 s and their bytes, looks the rule paused, pauses, looks capped,
 /// looks with the aim out of reach, copies passed by as back from it lately.
 #[cfg(windows)]
-pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 #[cfg(windows)]
 pub(crate) const C_LET_GO: usize = 0;
 #[cfg(windows)]
@@ -4174,13 +4198,16 @@ const C_BACK_BYTES: usize = 3;
 #[cfg(windows)]
 pub(crate) const C_PAUSED: usize = 4;
 #[cfg(windows)]
-const C_PAUSES: usize = 5;
+pub(crate) const C_PAUSES: usize = 5;
 #[cfg(windows)]
 const C_CARD: usize = 6;
 #[cfg(windows)]
 pub(crate) const C_UNREACHABLE: usize = 7;
 #[cfg(windows)]
 pub(crate) const C_PROTECTED: usize = 8;
+/// B.13: copies the card's rule let go that were made again, however late.
+#[cfg(windows)]
+pub(crate) const C_BACK_ANY: usize = 9;
 
 /// `VICTORY_SWEEP_HELD_GRACE_S` (B.11; unset or 0: off, as before; up to 120), ms: a copy seen
 /// held by a list or a slot, or named by a title slot's write (one written with a view of it, or
@@ -9534,6 +9561,31 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(protect_for_ms(Some(0)), CARD_PROTECT_MS);
         assert_eq!(protect_for_ms(Some(10)), CARD_PROTECT_MS);
         assert_eq!(protect_for_ms(Some(100_000)), 7_200_000);
+    }
+
+    /// B.13 (`VICTORY_SWEEP_CAPPED_BACK_S`): unset as before (10 s); clamped to 5 to 600 s.
+    #[test]
+    fn the_back_window_is_10_s_unless_set() {
+        use super::back_window_ms;
+        assert_eq!(back_window_ms(None), 10_000);
+        assert_eq!(back_window_ms(Some(0)), 5_000);
+        assert_eq!(back_window_ms(Some(90)), 90_000);
+        assert_eq!(back_window_ms(Some(100_000)), 600_000);
+    }
+
+    /// B.11 run 064419's shares in one window of the back-off: of ~2,040 let go in 20 s, ~29
+    /// came back within 10 s (1.4 %: no pause at 3 %); ~430 more later (21 % in all): counted
+    /// with a longer window ([`super::back_window_ms`]), the rule pauses.
+    #[test]
+    fn late_returns_pause_the_rule_when_counted() {
+        use super::{CardBackoff, card_backoff_weighed};
+        let weigh = |back_in_window: u64| {
+            let mut b = CardBackoff::default();
+            let _ = card_backoff_weighed(&mut b, 1_000, (10_000, 100), None, 3, 60_000);
+            card_backoff_weighed(&mut b, 21_000, (12_040, 100 + back_in_window), None, 3, 60_000)
+        };
+        assert_eq!(weigh(29), (false, None), "10 s: under 3 %");
+        assert_eq!(weigh(29 + 430), (true, Some((2_040, 459))), "60 s: over 3 %");
     }
 
     #[test]

@@ -285,6 +285,53 @@ if "%V5B_B12%"=="1" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTOR
 if "%V5B_B12%"=="2" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_PROCESS_HEAPS=1"
 if "%V5B_B12%"=="3" set "V5B_B12_SET=--set VICTORY_ASYNC_LAND=1 --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
 if "%V5B_B12%"=="4" set "V5B_B12_SET=--set VICTORY_PROCESS_HEAPS=1"
+if "%V5B_B12%"=="5" set "V5B_B12_SET=--set VICTORY_ALLOCATOR=system --set VICTORY_INPLACE_SYNC_ONLY=1 --set VICTORY_ASYNC_LAND=1 --set VICTORY_WAIT_RESIDENT=textures --set VICTORY_PROCESS_HEAPS=1"
+rem   V5B_B12=5  (B.13's base) 1 without SUBMIT_SPLIT + OFF_LINE.
+
+rem B.13 (EXPERIMENTAL, empty unless V5B_B13 is set before a launcher: STABLE,
+rem B.11, B.12 and DIAGNOSTIC's default mode do not change; none of these is in
+rem the shader cache key). See docs/v5b/B13_B11_AUTOPSY_AND_CPU_COPY_SPEEDUPS.md.
+rem   V5B_B13=1  all of B.13:
+rem              SWEEP_CAPPED_BACK_S=60  a texture the card rule let go that
+rem                    is made again within 60 s (not 10 s) counts against the
+rem                    rule (pause at 3 %%) and is kept from it 30 min. B.11
+rem                    run 064419: 1.4 %% back within 10 s, never a pause after
+rem                    minute 3, 25,015 made again later. Needs SWEEP_CAPPED=1
+rem                    (V5B_B11=1 or 2).
+rem              SEND_COPIED_RANGE=1  a CPU buffer copy looks only at the card
+rem                    copies that hold its range (turing 8bc49a018).
+rem              TAKE_SPLIT_FINE=1  refreshes of 256 KiB and more taken by
+rem                    several threads in 64 KiB parts (turing 8bc49a018; was
+rem                    1 MiB / 256 KiB).
+rem              REBAR_IDLE_MS=8000  windows in CPU-mapped card memory (ReBAR)
+rem                    let go after 8 s idle (turing 8bc49a018, own time).
+rem   V5B_B13=2  textures only (SWEEP_CAPPED_BACK_S=60).
+rem   V5B_B13=3  CPU only (SEND_COPIED_RANGE + TAKE_SPLIT_FINE + REBAR_IDLE_MS).
+rem   V5B_B13=4  nothing switched: the B.13 CSV columns alone.
+rem A/B switches (empty: off), for any launcher that adds V5B_B13_AB:
+rem   V5B_KEEP_SHOWN=2        a slot rewritten with another texture keeps the
+rem                           old one until the new one is up, unchecked (PRs
+rem                           #4718/#4602; fewer white flashes, may show another
+rem                           surface's or noisy texels: acid colours).
+rem   V5B_KEEP_SHOWN=1        the same for moved/resized ones only.
+rem   V5B_KEEP_SHOWN=checked  the default spelled out (moved: same bytes only).
+rem   V5B_AHEAD=1             first uploads on a copy queue of their own
+rem                           (UPLOAD_AHEAD=1) without the commit gate, held to
+rem                           32 MB on their way (UPLOAD_AHEAD_UNGATED=1).
+rem   V5B_AHEAD=2             UPLOAD_AHEAD=1 with the gate (as upstream).
+rem   V5B_HEADROOM=1024       texture line at budget - 1024 MB (B.11 had 512:
+rem                           over budget). Not below 1024 on 8 GB with FG.
+rem   V5B_SPLIT=1             SUBMIT_SPLIT=1 + OFF_LINE=1 (B.12's CPU pair).
+set "V5B_B13_SET="
+if "%V5B_B13%"=="1" set "V5B_B13_SET=--set VICTORY_SWEEP_CAPPED_BACK_S=60 --set VICTORY_SEND_COPIED_RANGE=1 --set VICTORY_TAKE_SPLIT_FINE=1 --set VICTORY_REBAR_IDLE_MS=8000"
+if "%V5B_B13%"=="2" set "V5B_B13_SET=--set VICTORY_SWEEP_CAPPED_BACK_S=60"
+if "%V5B_B13%"=="3" set "V5B_B13_SET=--set VICTORY_SEND_COPIED_RANGE=1 --set VICTORY_TAKE_SPLIT_FINE=1 --set VICTORY_REBAR_IDLE_MS=8000"
+set "V5B_B13_AB="
+if defined V5B_KEEP_SHOWN set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_KEEP_SHOWN=%V5B_KEEP_SHOWN%"
+if "%V5B_AHEAD%"=="1" set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_UPLOAD_AHEAD=1 --set VICTORY_UPLOAD_AHEAD_UNGATED=1"
+if "%V5B_AHEAD%"=="2" set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_UPLOAD_AHEAD=1"
+if defined V5B_HEADROOM set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_ROOM_HEADROOM_MB=%V5B_HEADROOM%"
+if "%V5B_SPLIT%"=="1" set "V5B_B13_AB=%V5B_B13_AB% --set VICTORY_SUBMIT_SPLIT=1 --set VICTORY_OFF_LINE=1"
 rem (The environment half of ALLOCATOR and V5B_MI_PURGE is set by
 rem PLAY_B_EXPERIMENTAL_B12.cmd itself, so no other launcher can pick it up.)
 
